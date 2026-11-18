@@ -1,4 +1,13 @@
 import type { DurableInbox } from "./durable-inbox.js";
+import type {
+	RunApprovalItem,
+	RunCardView,
+	RunGoalActionView,
+	RunToolTraceItem,
+	RunUsageFooter,
+} from "./feishu-cards.js";
+import type { GoalState } from "./goals/types.js";
+import type { ApprovalTicket } from "./policy/approvals.js";
 import type { PromptRewriteResult } from "./prompt-rewrite.js";
 import type { Attachment } from "./store.js";
 
@@ -64,6 +73,10 @@ export interface ChatTransport {
 		state: "submitted" | "failed",
 		reason?: string,
 	): Promise<void>;
+	postRunCard?(channel: string, view: RunCardView): Promise<string>;
+	patchRunCard?(channel: string, messageId: string, view: RunCardView): Promise<void>;
+	postGoalCard?(channel: string, goal: GoalState | undefined, message?: string): Promise<string>;
+	postApprovalCard?(channel: string, tickets: readonly ApprovalTicket[], summaryText: string): Promise<string>;
 	postMessage(channel: string, text: string): Promise<string>;
 	updateMessage(channel: string, messageId: string, text: string): Promise<void>;
 	deleteMessage(channel: string, messageId: string): Promise<void>;
@@ -96,6 +109,11 @@ export interface ChatContext {
 	uploadFile(filePath: string, title?: string): Promise<void>;
 	setWorking(working: boolean): Promise<void>;
 	deleteMessage(): Promise<void>;
+	recordToolStep?(step: RunToolTraceItem): Promise<void>;
+	recordApprovalRequired?(approval: RunApprovalItem): Promise<void>;
+	recordUsage?(usage: RunUsageFooter): Promise<void>;
+	recordGoalOutcome?(goal: RunGoalActionView): void;
+	recordErrorDetail?(detail: string): void;
 }
 
 export interface ChatHandler {

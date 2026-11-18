@@ -1,6 +1,14 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { createWriteStream, existsSync, readFileSync, realpathSync, type WriteStream } from "node:fs";
+import {
+	createWriteStream,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	readFileSync,
+	realpathSync,
+	type WriteStream,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { finished } from "node:stream/promises";
@@ -9,6 +17,46 @@ import { diagnosticText } from "./redaction.js";
 import { releaseArchiveReservation, reserveArchiveBytes } from "./resource-policy.js";
 
 export type SandboxConfig = { type: "host" } | { type: "docker"; container: string };
+
+export interface ToolArchiveConfig {
+	/** Host channel directory (e.g. /path/to/data/<channelId>). */
+	channelDir: string;
+	/** Channel directory path visible inside the executor (e.g. /workspace/<channelId> in Docker). */
+	visibleChannelDir: string;
+}
+
+/**
+ * Create `<channelDir>/scratch/.tool-logs` on the host while rejecting symlinks at every level
+ * so container tools cannot redirect host archive writes outside the channel workspace.
+ */
+export function resolveSafeToolArchiveFile(
+	archiveConfig: ToolArchiveConfig | undefined,
+	fileName: string,
+): { hostPath: string; visiblePath: string } {
+	if (!archiveConfig) {
+		const hostPath = join(tmpdir(), fileName);
+		return { hostPath, visiblePath: hostPath };
+	}
+	const rootStat = lstatSync(archiveConfig.channelDir);
+	if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+		throw new Error("Tool archive channel directory must be a non-symlink directory");
+	}
+	let current = archiveConfig.channelDir;
+	for (const segment of ["scratch", ".tool-logs"]) {
+		current = join(current, segment);
+		if (!existsSync(current)) {
+			mkdirSync(current, { mode: 0o700 });
+		}
+		const stat = lstatSync(current);
+		if (!stat.isDirectory() || stat.isSymbolicLink()) {
+			throw new Error(`Tool archive directory segment must not be linked: ${segment}`);
+		}
+	}
+	return {
+		hostPath: join(current, fileName),
+		visiblePath: `${archiveConfig.visibleChannelDir.replace(/\/+$/, "")}/scratch/.tool-logs/${fileName}`,
+	};
+}
 
 export function parseSandboxArg(value: string): SandboxConfig {
 	if (value === "host") {
@@ -221,11 +269,15 @@ function execSimple(cmd: string, args: string[]): Promise<string> {
 /**
  * Create an executor that runs commands either on host or in Docker container
  */
-export function createExecutor(config: SandboxConfig, defaultTimeoutSeconds = 120): Executor {
+export function createExecutor(
+	config: SandboxConfig,
+	defaultTimeoutSeconds = 120,
+	archiveConfig?: ToolArchiveConfig,
+): Executor {
 	if (config.type === "host") {
-		return new HostExecutor(defaultTimeoutSeconds);
+		return new HostExecutor(defaultTimeoutSeconds, archiveConfig);
 	}
-	return new DockerExecutor(config.container, defaultTimeoutSeconds);
+	return new DockerExecutor(config.container, defaultTimeoutSeconds, archiveConfig);
 }
 
 export interface Executor {
@@ -253,6 +305,7 @@ export interface ExecResult {
 	code: number;
 	outputTruncated?: boolean;
 	fullOutputPath?: string;
+	visibleOutputPath?: string;
 }
 
 const MAX_CAPTURE_BYTES = 10 * 1024 * 1024;
@@ -267,7 +320,10 @@ function captureTail(text: string): string {
 }
 
 class HostExecutor implements Executor {
-	constructor(private readonly defaultTimeoutSeconds: number) {}
+	constructor(
+		private readonly defaultTimeoutSeconds: number,
+		private readonly archiveConfig?: ToolArchiveConfig,
+	) {}
 
 	async exec(command: string, options?: ExecOptions): Promise<ExecResult> {
 		options = { ...options, timeout: options?.timeout ?? this.defaultTimeoutSeconds };
@@ -279,7 +335,13 @@ class HostExecutor implements Executor {
 			throw new Error("Command timeout must be a positive finite number within the Node timer range");
 		}
 		const shell = process.platform === "win32" ? "cmd" : "sh";
-		return executeProcess(shell, [process.platform === "win32" ? "/c" : "-c", command], options);
+		return executeProcess(
+			shell,
+			[process.platform === "win32" ? "/c" : "-c", command],
+			options,
+			undefined,
+			this.archiveConfig,
+		);
 	}
 
 	getWorkspacePath(hostPath: string): string {
@@ -295,6 +357,7 @@ function executeProcess(
 	args: string[],
 	options: ExecOptions,
 	hooks?: ProcessHooks,
+	archiveConfig?: ToolArchiveConfig,
 ): Promise<ExecResult> {
 	return new Promise((resolve, reject) => {
 		const child = spawn(program, args, { detached: true, stdio: [hooks ? "pipe" : "ignore", "pipe", "pipe"] });
@@ -314,6 +377,7 @@ function executeProcess(
 		let archive: WriteStream | undefined;
 		let archiveDone: Promise<void> | undefined;
 		let fullOutputPath: string | undefined;
+		let visibleOutputPath: string | undefined;
 
 		let stopPromise: Promise<void> | undefined;
 		let stopError: unknown;
@@ -348,7 +412,15 @@ function executeProcess(
 			if (archiveError) return;
 			const previous = kind === "stdout" ? stdout : stderr;
 			if (!archive && Buffer.byteLength(previous + data, "utf8") > MAX_CAPTURE_BYTES) {
-				fullOutputPath = join(tmpdir(), `lightclaw-exec-${randomUUID()}.log`);
+				try {
+					const target = resolveSafeToolArchiveFile(archiveConfig, `lightclaw-exec-${randomUUID()}.log`);
+					fullOutputPath = target.hostPath;
+					visibleOutputPath = target.visiblePath;
+				} catch (error) {
+					archiveError = error;
+					kill();
+					return;
+				}
 				archive = createWriteStream(fullOutputPath, { flags: "wx", mode: 0o600 });
 				archive.on("drain", () => {
 					child.stdout?.resume();
@@ -406,7 +478,8 @@ function executeProcess(
 			if (archiveError)
 				throw new Error(`Command output archive failed: ${String(archiveError)}`, { cause: archiveError });
 			if (executionError) throw executionError;
-			const preview = `${stdout}\n${stderr}${fullOutputPath ? `\nFull output: ${fullOutputPath}` : ""}`.trim();
+			const displayPath = visibleOutputPath ?? fullOutputPath;
+			const preview = `${stdout}\n${stderr}${displayPath ? `\nFull output: ${displayPath}` : ""}`.trim();
 			if (options?.signal?.aborted) {
 				throw new Error(`${preview}\nCommand aborted`.trim(), { cause: options.signal.reason });
 			}
@@ -421,6 +494,7 @@ function executeProcess(
 				code: code ?? 128,
 				outputTruncated: fullOutputPath !== undefined,
 				fullOutputPath,
+				visibleOutputPath,
 			});
 		};
 		child.on("close", (code) => {
@@ -439,6 +513,7 @@ class DockerExecutor implements Executor {
 	constructor(
 		private container: string,
 		private readonly defaultTimeoutSeconds: number,
+		private readonly archiveConfig?: ToolArchiveConfig,
 	) {}
 
 	async exec(command: string, options?: ExecOptions): Promise<ExecResult> {
@@ -480,6 +555,7 @@ class DockerExecutor implements Executor {
 				],
 				{ ...options, timeout },
 				{ cancel },
+				this.archiveConfig,
 			);
 			if (result.code !== 0) await cancel();
 			unconfirmedDockerTasks.delete(identity);

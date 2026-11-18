@@ -1,5 +1,7 @@
 export { featureEnabled } from "./features.js";
 
+import { parseModelPricingJson } from "./pricing.js";
+
 export type TransportKind = "feishu" | "slack";
 
 export interface LightClawFeatures {
@@ -69,8 +71,14 @@ export interface LightClawConfig {
 	maxRunDurationMs?: number;
 	maxRunToolCalls?: number;
 	maxRunTokens?: number;
+	maxRunCost?: number;
+	maxGoalCost?: number;
+	cacheReadTokenWeight?: number;
+	modelPricingJson?: string;
+	memoryAbstentionGuard?: boolean;
 	bashTimeoutSeconds?: number;
 	platformTimeoutMs?: number;
+	feishuCardPatchIntervalMs?: number;
 	queueMaxPending?: number;
 	queueMaxWaitMs?: number;
 	channelCacheMaxEntries?: number;
@@ -140,6 +148,21 @@ function positiveInteger(
 	const parsed = Number(value);
 	if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > maximum) {
 		throw new Error(`${name} 必须是 1 到 ${maximum} 之间的正整数`);
+	}
+	return parsed;
+}
+
+function positiveNumber(
+	value: string | undefined,
+	name: string,
+	minimum = 0,
+	inclusiveMinimum = false,
+): number | undefined {
+	if (value === undefined || !value.trim()) return undefined;
+	const parsed = Number(value);
+	const validMin = inclusiveMinimum ? parsed >= minimum : parsed > minimum;
+	if (!Number.isFinite(parsed) || !validMin) {
+		throw new Error(`${name} 必须是${inclusiveMinimum ? "不小于" : "大于"} ${minimum} 的有限数字`);
 	}
 	return parsed;
 }
@@ -237,6 +260,25 @@ function loadBase(env: NodeJS.ProcessEnv = process.env): LightClawConfig {
 		),
 		maxRunToolCalls: positiveInteger(env.LIGHTCLAW_RUN_MAX_TOOL_CALLS, 100, "LIGHTCLAW_RUN_MAX_TOOL_CALLS"),
 		maxRunTokens: positiveInteger(env.LIGHTCLAW_RUN_MAX_TOKENS, 100_000, "LIGHTCLAW_RUN_MAX_TOKENS"),
+		maxRunCost: positiveNumber(env.LIGHTCLAW_RUN_MAX_COST, "LIGHTCLAW_RUN_MAX_COST", 0, false),
+		maxGoalCost: positiveNumber(env.LIGHTCLAW_GOAL_MAX_COST, "LIGHTCLAW_GOAL_MAX_COST", 0, false),
+		cacheReadTokenWeight: positiveNumber(
+			env.LIGHTCLAW_CACHE_READ_TOKEN_WEIGHT,
+			"LIGHTCLAW_CACHE_READ_TOKEN_WEIGHT",
+			0,
+			true,
+		),
+		modelPricingJson: (() => {
+			const raw = env.LIGHTCLAW_MODEL_PRICING_JSON?.trim() || undefined;
+			parseModelPricingJson(raw);
+			return raw;
+		})(),
+		memoryAbstentionGuard: (() => {
+			const raw = env.LIGHTCLAW_MEMORY_ABSTENTION_GUARD?.trim().toLowerCase();
+			if (raw === undefined || raw === "" || raw === "true") return true;
+			if (raw === "false") return false;
+			throw new Error("LIGHTCLAW_MEMORY_ABSTENTION_GUARD 必须是 true 或 false");
+		})(),
 		queueMaxPending: positiveInteger(env.LIGHTCLAW_QUEUE_MAX_PENDING, 5, "LIGHTCLAW_QUEUE_MAX_PENDING"),
 		channelCacheMaxEntries: positiveInteger(
 			env.LIGHTCLAW_CHANNEL_CACHE_MAX_ENTRIES,
@@ -267,6 +309,10 @@ function loadBase(env: NodeJS.ProcessEnv = process.env): LightClawConfig {
 			"LIGHTCLAW_PLATFORM_TIMEOUT_MS",
 			2_147_483_647,
 		),
+		feishuCardPatchIntervalMs:
+			env.LIGHTCLAW_FEISHU_CARD_PATCH_MS !== undefined
+				? positiveInteger(env.LIGHTCLAW_FEISHU_CARD_PATCH_MS, 800, "LIGHTCLAW_FEISHU_CARD_PATCH_MS", 60_000)
+				: 800,
 	};
 }
 

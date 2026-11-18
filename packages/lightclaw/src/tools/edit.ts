@@ -2,6 +2,7 @@ import type { AgentTool } from "@mariozechner/pi-agent-core";
 import * as Diff from "diff";
 import { Type } from "typebox";
 import type { Executor } from "../sandbox.js";
+import { shellEscape, writeExecutorFileAtomic } from "./atomic-write.js";
 
 /**
  * Generate a unified diff string with line numbers and context
@@ -139,13 +140,8 @@ export function createEditTool(executor: Executor): AgentTool<typeof editSchema>
 				);
 			}
 
-			// Write the file back
-			const writeResult = await executor.exec(`printf '%s' ${shellEscape(newContent)} > ${shellEscape(path)}`, {
-				signal,
-			});
-			if (writeResult.code !== 0) {
-				throw new Error(writeResult.stderr || `Failed to write file: ${path}`);
-			}
+			// Write the file back atomically (chunked when exceeding shell arg limits)
+			await writeExecutorFileAtomic(executor, path, newContent, signal);
 
 			return {
 				content: [
@@ -158,8 +154,4 @@ export function createEditTool(executor: Executor): AgentTool<typeof editSchema>
 			};
 		},
 	};
-}
-
-function shellEscape(s: string): string {
-	return `'${s.replace(/'/g, "'\\''")}'`;
 }

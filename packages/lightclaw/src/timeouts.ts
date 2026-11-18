@@ -50,5 +50,12 @@ export function withTimedChatContext(
 		uploadFile: (path, title) => call("uploadFile", () => ctx.uploadFile(path, title)),
 		setWorking: (working) => call("setWorking", () => ctx.setWorking(working)),
 		deleteMessage: () => call("deleteMessage", () => ctx.deleteMessage()),
+		recordToolStep: ctx.recordToolStep
+			? (step) => call("recordToolStep", () => ctx.recordToolStep!(step))
+			: undefined,
+		recordApprovalRequired: ctx.recordApprovalRequired
+			? (approval) => call("recordApprovalRequired", () => ctx.recordApprovalRequired!(approval))
+			: undefined,
+		recordUsage: ctx.recordUsage ? (usage) => call("recordUsage", () => ctx.recordUsage!(usage)) : undefined,
 	};
 }

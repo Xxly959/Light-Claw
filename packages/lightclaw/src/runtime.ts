@@ -9,6 +9,7 @@ import {
 } from "./agent.js";
 import { CriticalAuditError, configureAuditDirectory } from "./audit/storage.js";
 import { assertControlAuthorized, ControlAuthorizationError } from "./authorization.js";
+import { createRuntimeChatContext } from "./chat-context.js";
 import type { LightClawConfig } from "./config.js";
 import { DurableInbox } from "./durable-inbox.js";
 import { writeDurableJson } from "./durable-state.js";
@@ -27,29 +28,16 @@ import { CacheCapacityError, IdleResourceCache } from "./idle-cache.js";
 import * as log from "./log.js";
 import { type RunAuditEvent, appendAuditEvent as writeAuditEvent } from "./observability.js";
 import { OperationJournal } from "./operations.js";
-import { fitPlatformText } from "./platform-text.js";
 import { ApprovalStore } from "./policy/approvals.js";
 import { handleApprovalCommand } from "./policy/commands.js";
-import {
-	createPromptRewriter,
-	describePromptFailure,
-	PromptDraftStore,
-	PromptEntryStore,
-	type PromptRewriter,
-} from "./prompt-input.js";
-import type { PromptRewriteResult } from "./prompt-rewrite.js";
+import { PromptDraftStore, PromptEntryStore, type PromptRewriter } from "./prompt-input.js";
+import { handlePromptWorkflow } from "./prompt-workflow.js";
 import { handleRecoveryCommand } from "./recovery-control.js";
 import { diagnosticText } from "./redaction.js";
 import { assertNoUnconfirmedDockerTasks, type SandboxConfig } from "./sandbox.js";
 import { ChannelStore } from "./store.js";
-import { OperationTimeoutError, withTimeout } from "./timeouts.js";
-import {
-	type ChatContext,
-	type ChatEvent,
-	type ChatHandler,
-	type ChatTransport,
-	isImmediateGoalControl,
-} from "./transport.js";
+import { withTimeout } from "./timeouts.js";
+import { type ChatEvent, type ChatHandler, type ChatTransport, isImmediateGoalControl } from "./transport.js";
 
 export interface RuntimeFault {
 	kind: string;
@@ -152,6 +140,7 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 				maxCycles: config.maxGoalCycles,
 				maxFailures: config.maxGoalFailures,
 				maxStaleCycles: config.maxStaleCycles,
+				maxCost: config.maxGoalCost,
 			},
 		});
 	}
@@ -222,99 +211,8 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 		});
 	}
 
-	function createChatContext(event: ChatEvent, transport: ChatTransport, isEvent?: boolean): ChatContext {
-		let messageId: string | null = null;
-		const threadMessageIds: string[] = [];
-		let accumulatedText = "";
-		let isWorking = true;
-		let updatePromise = Promise.resolve();
-		const eventFilename = isEvent ? event.text.match(/^\[EVENT:([^:]+):/)?.[1] : undefined;
-		const user = transport.getUser(event.user);
-		let expired: OperationTimeoutError | undefined;
-		const send = async <T>(operation: () => Promise<T>): Promise<T> => {
-			if (expired) throw expired;
-			try {
-				return await withTimeout(
-					() => trackPlatformRequest(operation),
-					config.platformTimeoutMs ?? 30_000,
-					"chat request",
-				);
-			} catch (error) {
-				if (error instanceof OperationTimeoutError) expired = error;
-				throw error;
-			}
-		};
-
-		const serialize = (operation: () => Promise<void>): Promise<void> => {
-			const next = () => {
-				if (expired) throw expired;
-				return operation();
-			};
-			updatePromise = updatePromise.then(next, next);
-			return updatePromise;
-		};
-		const fit = (text: string): string => fitPlatformText(text, transport.kind);
-
-		return {
-			message: {
-				text: event.text,
-				rawText: event.text,
-				user: event.user,
-				userName: user?.userName,
-				channel: event.channel,
-				ts: event.ts,
-				attachments: (event.attachments ?? []).map(({ local }) => ({ local })),
-			},
-			channelName: transport.getChannel(event.channel)?.name,
-			channels: transport.getAllChannels(),
-			users: transport.getAllUsers(),
-			respond: (text, shouldLog = true) =>
-				serialize(async () => {
-					accumulatedText = fit(accumulatedText ? `${accumulatedText}\n${text}` : text);
-					const displayText = isWorking ? `${accumulatedText} ...` : accumulatedText;
-					if (messageId) await send(() => transport.updateMessage(event.channel, messageId!, displayText));
-					else messageId = await send(() => transport.postMessage(event.channel, displayText));
-					if (shouldLog) transport.logBotResponse(event.channel, text, messageId);
-				}),
-			replaceMessage: (text) =>
-				serialize(async () => {
-					accumulatedText = fit(text);
-					const displayText = isWorking ? `${accumulatedText} ...` : accumulatedText;
-					if (messageId) await send(() => transport.updateMessage(event.channel, messageId!, displayText));
-					else messageId = await send(() => transport.postMessage(event.channel, displayText));
-				}),
-			respondInThread: (text) =>
-				serialize(async () => {
-					if (!messageId) return;
-					threadMessageIds.push(await send(() => transport.postInThread(event.channel, messageId!, fit(text))));
-				}),
-			setTyping: (typing) =>
-				serialize(async () => {
-					if (!typing || messageId) return;
-					accumulatedText = eventFilename ? `开始执行事件：${eventFilename}` : "正在思考";
-					messageId = await send(() => transport.postMessage(event.channel, `${accumulatedText} ...`));
-				}),
-			uploadFile: (filePath, title) => send(() => transport.uploadFile(event.channel, filePath, title)),
-			setWorking: (working) =>
-				serialize(async () => {
-					isWorking = working;
-					if (messageId)
-						await send(() =>
-							transport.updateMessage(event.channel, messageId!, `${accumulatedText}${working ? " ..." : ""}`),
-						);
-				}),
-			deleteMessage: () =>
-				serialize(async () => {
-					for (const id of threadMessageIds.reverse()) {
-						try {
-							await send(() => transport.deleteMessage(event.channel, id));
-						} catch {}
-					}
-					if (messageId) await send(() => transport.deleteMessage(event.channel, messageId!));
-					messageId = null;
-				}),
-		};
-	}
+	const createChatContext = (event: ChatEvent, transport: ChatTransport, isEvent?: boolean) =>
+		createRuntimeChatContext({ event, transport, config, isEvent, trackPlatformRequest });
 
 	function continuationEvent(event: ChatEvent, cycle: number): ChatEvent {
 		return {
@@ -483,227 +381,21 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 				throw new Error("频道有执行结果未知的任务；先检查副作用并人工处理 inbox 记录，再重试");
 			}
 
-			if (
-				transport.kind === "feishu" &&
-				/^(?:任务入口|\/prompt-entry)$/.test(event.text.trim()) &&
-				!event.promptSubmission &&
-				!event.promptConfirmation &&
-				!event.promptEntry
-			) {
-				try {
-					if (
-						event.origin !== "platform" ||
-						!event.user ||
-						!featureEnabled(config, "optimization") ||
-						!transport.postPromptEntryCard
-					)
-						throw new Error("当前入口不支持任务卡片");
-					const entry = promptEntries.create(event);
-					writeAuditEvent(workingDir, {
-						type: "prompt_optimization",
-						channelId: event.channel,
-						detail: JSON.stringify({ phase: "entry_requested", id: entry.id, actor: event.user }),
-					});
-					if (!entry.messageId)
-						await deliver(event.channel, "prompt-entry", async () => {
-							const messageId = await transport.postPromptEntryCard!(event.channel, entry.id);
-							promptEntries.bind(entry.id, messageId);
-						});
-				} catch (error) {
-					if (error instanceof CriticalAuditError) throw error;
-					await deliver(event.channel, "prompt-entry-error", () =>
-						transport.postMessage(event.channel, describePromptFailure(error).message),
-					);
-				}
-				return;
-			}
-
-			if (
-				transport.kind === "feishu" &&
-				(event.promptEntry || /^\/prompt(?:\s|$)/.test(event.text.trim())) &&
-				!event.promptSubmission &&
-				!event.promptConfirmation
-			) {
-				try {
-					if (
-						event.origin !== "platform" ||
-						transport.kind !== "feishu" ||
-						!featureEnabled(config, "optimization") ||
-						!transport.postPromptComposerCard
-					)
-						throw new Error("当前入口不支持提示词表单");
-					if (event.promptEntry) {
-						promptEntries.assertBound(event.promptEntry.id, event.channel, event.promptEntry.messageId);
-						writeAuditEvent(workingDir, {
-							type: "prompt_optimization",
-							channelId: event.channel,
-							detail: JSON.stringify({ phase: "entry_opened", id: event.promptEntry.id, actor: event.user }),
-						});
-					}
-					const initialInput = event.promptEntry ? "" : event.text.trim().slice("/prompt".length).trimStart();
-					const draft = promptDrafts.create({ ...event, text: initialInput });
-					if (!draft.messageId) {
-						const sent = await deliver(event.channel, "prompt-form", async () => {
-							const messageId = await transport.postPromptComposerCard!(event.channel, draft.id, initialInput);
-							promptDrafts.bindCard(draft.id, messageId);
-						});
-						if (!sent) return;
-					}
-				} catch (error) {
-					if (error instanceof CriticalAuditError) throw error;
-					await deliver(event.channel, "prompt-form-error", () =>
-						transport.postMessage(event.channel, describePromptFailure(error).message),
-					);
-				}
-				return;
-			}
-			const fromPromptForm = event.promptSubmission !== undefined || event.promptConfirmation !== undefined;
-			const promptAction = event.promptSubmission ?? event.promptConfirmation;
-			if (promptAction) {
-				const action = promptAction;
-				const confirming = event.promptConfirmation !== undefined;
-				let claimed = false,
-					consumed = false;
-				const controller = new AbortController();
-				let deadline: ReturnType<typeof setTimeout> | undefined;
-				let rewriteTimedOut = false;
-				try {
-					if (
-						event.origin !== "platform" ||
-						transport.kind !== "feishu" ||
-						!featureEnabled(config, "optimization")
-					)
-						throw new Error("提示词表单不可用");
-					if (channelStates.peek(event.channel)?.running || promptRuns.has(event.channel))
-						throw new Error("频道正在运行，请结束后重新打开 /prompt");
-					if (goalStore(event.channel).get()?.status === "active")
-						throw new Error("请先暂停当前长期目标，再提交独立提示词");
-					if (!confirming && event.promptSubmission?.optimize && !transport.showPromptPreviewCard)
-						throw new Error("当前入口不支持提示词表单");
-					const draft = confirming
-						? promptDrafts.confirm(action.draftId, event.user, event.channel, action.messageId, action.input)
-						: promptDrafts.claim(
-								action.draftId,
-								event.user,
-								event.channel,
-								action.messageId,
-								action.input,
-								event.promptSubmission!.optimize,
-							);
-					claimed = true;
-					writeAuditEvent(workingDir, {
-						type: "prompt_optimization",
-						channelId: event.channel,
-						detail: JSON.stringify({
-							phase: confirming ? "confirmed" : "submitted",
-							id: draft.id,
-							actor: event.user,
-							optimize: draft.optimize,
-						}),
-					});
-					promptRuns.set(event.channel, { controller, user: event.user });
-					if (transport.closePromptComposerCard)
-						await deliver(event.channel, "prompt-form-close", () =>
-							transport.closePromptComposerCard!(event.channel, action.messageId, "submitted"),
-						);
-					controller.signal.throwIfAborted();
-					let effectiveInput = confirming ? action.input : draft.input;
-					let rewriteDetails: PromptRewriteResult | undefined;
-					if (draft.optimize && !confirming) {
-						const timeoutMs = config.modelAttemptTimeoutMs ?? 120000;
-						deadline = setTimeout(() => {
-							rewriteTimedOut = true;
-							controller.abort();
-						}, timeoutMs);
-						const rewrite =
-							options.promptRewriter ??
-							createPromptRewriter(config, {
-								onUsage: (step, model, usage) =>
-									writeAuditEvent(workingDir, {
-										type: "prompt_optimization",
-										channelId: event.channel,
-										detail: JSON.stringify({
-											id: draft.id,
-											step,
-											provider: model.provider,
-											model: model.id,
-											usage,
-										}),
-									}),
-							});
-						rewriteDetails = await withTimeout(
-							() => rewrite(draft.input, controller.signal),
-							timeoutMs,
-							"prompt rewrite",
-						);
-						effectiveInput = rewriteDetails.prompt;
-						controller.signal.throwIfAborted();
-					}
-					if (stopping) throw new Error("停止期间不执行提示词");
-					if (draft.optimize && !confirming) {
-						promptDrafts.preview(draft.id, effectiveInput, rewriteDetails);
-						const shown = await deliver(event.channel, "prompt-preview", () =>
-							transport.showPromptPreviewCard!(
-								event.channel,
-								action.messageId,
-								draft.id,
-								effectiveInput,
-								draft.input,
-								rewriteDetails,
-							),
-						);
-						if (!shown) throw new Error("提示词预览未确认送达");
-						controller.signal.throwIfAborted();
-						writeAuditEvent(workingDir, {
-							type: "prompt_optimization",
-							channelId: event.channel,
-							detail: JSON.stringify({ phase: "preview", id: draft.id, effectiveChars: effectiveInput.length }),
-						});
-						return; // Preview is UI/control state, never an Agent turn.
-					}
-					promptDrafts.consume(draft.id, effectiveInput);
-					consumed = true;
-					writeAuditEvent(workingDir, {
-						type: "prompt_optimization",
-						channelId: event.channel,
-						detail: JSON.stringify({
-							phase: "consumed",
-							id: draft.id,
-							optimize: draft.optimize,
-							originalChars: draft.input.length,
-							effectiveChars: effectiveInput.length,
-						}),
-					});
-					event = { ...event, text: effectiveInput, promptSubmission: undefined, promptConfirmation: undefined };
-				} catch (error) {
-					if (error instanceof CriticalAuditError) throw error;
-					const failure = describePromptFailure(error, {
-						timedOut: rewriteTimedOut,
-						cancelled: controller.signal.aborted,
-					});
-					if (claimed && !consumed) promptDrafts.fail(action.draftId, failure.code);
-					writeAuditEvent(workingDir, {
-						type: "prompt_optimization",
-						channelId: event.channel,
-						detail: JSON.stringify({ phase: "failed", id: action.draftId, failureCode: failure.code }),
-					});
-					if (claimed && transport.closePromptComposerCard)
-						await deliver(event.channel, "prompt-form-failed", () =>
-							transport.closePromptComposerCard!(event.channel, action.messageId, "failed", failure.message),
-						);
-					await deliver(event.channel, "prompt-submission-failed", () =>
-						transport.postMessage(
-							event.channel,
-							`提示词未执行：${failure.message} 请点击任务入口的“输入任务”重新打开表单。`,
-						),
-					);
-					return;
-				} finally {
-					controller.abort();
-					clearTimeout(deadline);
-					if (promptRuns.get(event.channel)?.controller === controller) promptRuns.delete(event.channel);
-				}
-			}
+			const promptOutcome = await handlePromptWorkflow(event, transport, {
+				config,
+				workingDir,
+				promptEntries,
+				promptDrafts,
+				promptRuns,
+				promptRewriter: options.promptRewriter,
+				isStopping: () => stopping,
+				isChannelRunning: (channelId) => channelStates.peek(channelId)?.running ?? false,
+				goalStore,
+				deliver,
+			});
+			if (promptOutcome.kind === "completed") return;
+			event = promptOutcome.event;
+			const fromPromptForm = promptOutcome.fromPromptForm;
 
 			let state: ChannelState;
 			let command: GoalCommandResult;
@@ -735,7 +427,13 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 								: "";
 						if (approval.response)
 							await deliver(event.channel, "approval", () =>
-								transport.postMessage(event.channel, `${approval.response}${suffix}`),
+								transport.postApprovalCard && !approval.startRun
+									? transport.postApprovalCard(
+											event.channel,
+											state.approvals.list(),
+											`${approval.response}${suffix}`,
+										)
+									: transport.postMessage(event.channel, `${approval.response}${suffix}`),
 							);
 						if (!canResume) return;
 						command = {
@@ -811,7 +509,9 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 					if (
 						command.response &&
 						!(await deliver(event.channel, "command", () =>
-							transport.postMessage(event.channel, command.response!),
+							transport.postGoalCard && !command.retryText
+								? transport.postGoalCard(event.channel, command.goal ?? state.goals.get(), command.response)
+								: transport.postMessage(event.channel, command.response!),
 						))
 					) {
 						if (command.startRun && !stopping)
@@ -925,7 +625,13 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 							result.stopReason === "error" || (result.stopReason === "aborted" && !result.deliveryError);
 						const recorded =
 							after?.status === "active"
-								? state.goals.recordCycle(failed, after.progressVersion > (before?.progressVersion ?? 0))
+								? state.goals.recordCycle(failed, after.progressVersion > (before?.progressVersion ?? 0), {
+										inputTokens: result.inputTokens,
+										outputTokens: result.outputTokens,
+										cacheReadTokens: result.cacheReadTokens,
+										cost: result.cost,
+										usageIncomplete: result.usageIncomplete,
+									})
 								: after;
 						if (result.budgetReason) pauseActive(state, event.channel, result.budgetReason);
 						if (result.deliveryError) {
@@ -940,6 +646,18 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 								`平台投递失败；检查结果后发送 /goal resume：${result.deliveryError}`,
 							);
 							break;
+						}
+						const currentGoal = recorded ?? after;
+						if (currentGoal && ctx.recordGoalOutcome) {
+							ctx.recordGoalOutcome({
+								goalId: currentGoal.id,
+								objective: currentGoal.objective,
+								status: currentGoal.status,
+								cycle: currentGoal.cycle,
+								maxCycles: config.maxGoalCycles,
+								attemptId: currentGoal.verificationHistory.at(-1)?.attemptId,
+								pauseReason: currentGoal.pauseReason,
+							});
 						}
 						const notification = await operations.execute(
 							`notification:${event.channel}:${event.origin}:${event.ts}`,

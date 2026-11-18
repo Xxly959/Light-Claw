@@ -24,8 +24,10 @@ import type {
 	GoalCompletionOutcome,
 	GoalCompletionRequest,
 	GoalCreateInput,
+	GoalCycleUsage,
 	GoalLimits,
 	GoalState,
+	GoalUsageSummary,
 	GoalVerificationReport,
 	GoalVerificationRuntime,
 } from "./types.js";
@@ -221,6 +223,18 @@ function assertGoal(value: unknown): asserts value is GoalState {
 	}
 	for (const field of ["lastProgress", "pauseReason"]) {
 		if (value[field] !== undefined) assertText(value[field], field);
+	}
+	if (value.usage !== undefined) {
+		assertRecord(value.usage, "usage");
+		for (const field of ["inputTokens", "outputTokens", "cacheReadTokens", "incompleteRuns"]) {
+			assertCount(value.usage[field], `usage.${field}`);
+		}
+		if (
+			typeof value.usage.totalCost !== "number" ||
+			!Number.isFinite(value.usage.totalCost) ||
+			value.usage.totalCost < 0
+		)
+			throw new Error("usage.totalCost 非法");
 	}
 	if (value.completedAt !== undefined) assertDate(value.completedAt, "completedAt");
 }
@@ -553,16 +567,44 @@ export class GoalStore {
 		}));
 	}
 
-	recordCycle(failed: boolean, madeProgress: boolean): GoalState {
+	recordCycle(failed: boolean, madeProgress: boolean, cycleUsage?: GoalCycleUsage): GoalState {
 		this.requireStatus("active");
 		return this.update((goal) => {
-			const next = {
+			let usage: GoalUsageSummary | undefined = goal.usage;
+			if (cycleUsage) {
+				const prev = goal.usage ?? {
+					inputTokens: 0,
+					outputTokens: 0,
+					cacheReadTokens: 0,
+					totalCost: 0,
+					incompleteRuns: 0,
+				};
+				usage = {
+					inputTokens: prev.inputTokens + (cycleUsage.usageIncomplete ? 0 : Math.max(0, cycleUsage.inputTokens)),
+					outputTokens:
+						prev.outputTokens + (cycleUsage.usageIncomplete ? 0 : Math.max(0, cycleUsage.outputTokens)),
+					cacheReadTokens:
+						prev.cacheReadTokens +
+						(cycleUsage.usageIncomplete ? 0 : Math.max(0, cycleUsage.cacheReadTokens ?? 0)),
+					totalCost: prev.totalCost + (cycleUsage.usageIncomplete ? 0 : Math.max(0, cycleUsage.cost)),
+					incompleteRuns: prev.incompleteRuns + (cycleUsage.usageIncomplete ? 1 : 0),
+				};
+			}
+			const next: GoalState = {
 				...goal,
 				cycle: goal.cycle + 1,
 				consecutiveFailures: failed ? goal.consecutiveFailures + 1 : 0,
 				staleCycles: madeProgress ? 0 : goal.staleCycles + 1,
+				...(usage ? { usage } : {}),
 			};
 			if (!this.controlsEnabled) return next;
+			if (this.limits.maxCost !== undefined && (next.usage?.totalCost ?? 0) >= this.limits.maxCost) {
+				return {
+					...next,
+					status: "paused",
+					pauseReason: `达到目标成本上限 ($${(next.usage?.totalCost ?? 0).toFixed(4)} >= $${this.limits.maxCost.toFixed(4)})`,
+				};
+			}
 			if (next.cycle >= this.limits.maxCycles) return { ...next, status: "paused", pauseReason: "达到最大轮次" };
 			if (next.consecutiveFailures >= this.limits.maxFailures) {
 				return { ...next, status: "paused", pauseReason: "连续执行失败" };

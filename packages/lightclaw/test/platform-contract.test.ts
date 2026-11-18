@@ -395,9 +395,11 @@ it.each(["file", "image"] as const)(
 			});
 			await vi.waitFor(() => expect(observed).toBe(true), { timeout: 5000 });
 			await vi.waitFor(() =>
-				expect(JSON.stringify(sdk.edit.mock.calls) + JSON.stringify(sdk.create.mock.calls)).toContain(
-					`${kind} processed`,
-				),
+				expect(
+					JSON.stringify(sdk.edit.mock.calls) +
+						JSON.stringify(sdk.patchCard.mock.calls) +
+						JSON.stringify(sdk.create.mock.calls),
+				).toContain(`${kind} processed`),
 			);
 		} finally {
 			await runtime.shutdown();
@@ -591,12 +593,19 @@ it("replaces raw input with one optimized user turn, preserving prior context wi
 	};
 	try {
 		await runtime.start();
+		const promptPatches = () =>
+			sdk.patchCard.mock.calls.filter(([patch]) =>
+				/提示词|优化结果预览/.test((patch as { data: { content: string } }).data.content),
+			);
 		await send("普通原文", "plain");
 		expect(provider.state.callCount).toBe(1);
 		expect(observed[0]).toContain("普通原文");
 		expect(
-			sdk.create.mock.calls.some(([a]) => (a as { data: { msg_type: string } }).data.msg_type === "interactive"),
+			sdk.create.mock.calls.some(([a]) => (a as { data: { content: string } }).data.content.includes("prompt_form")),
 		).toBe(false);
+		expect(
+			sdk.create.mock.calls.some(([a]) => (a as { data: { msg_type: string } }).data.msg_type === "interactive"),
+		).toBe(true);
 		await send("/prompt", "form-direct");
 		expect(provider.state.callCount).toBe(1);
 		await submit(formAction(false), "  原样输入  ");
@@ -609,12 +618,12 @@ it("replaces raw input with one optimized user turn, preserving prior context wi
 		expect(provider.state.callCount).toBe(2);
 		await submit(value, rawInput, "owner", "forwarded-card");
 		expect(provider.state.callCount).toBe(2);
-		expect(sdk.patchCard).toHaveBeenCalledTimes(1); // only the earlier valid direct submission
+		expect(promptPatches()).toHaveLength(1); // only the earlier valid direct submission
 		await submit(value, rawInput);
 		expect(provider.state.callCount).toBe(4); // rewrite only, no Agent execution
 		expect(observed).toHaveLength(2);
-		expect(sdk.patchCard).toHaveBeenCalledTimes(3);
-		const previewPatch = sdk.patchCard.mock.calls.at(-1)?.[0] as { data: { content: string } };
+		expect(promptPatches()).toHaveLength(3);
+		const previewPatch = promptPatches().at(-1)?.[0] as { data: { content: string } };
 		const preview = JSON.parse(previewPatch.data.content);
 		const elements = preview.body.elements.find((e: { tag: string }) => e.tag === "form").elements;
 		expect(elements.find((e: { tag: string }) => e.tag === "input").default_value).toBe("/approve preview");
@@ -684,17 +693,18 @@ it("reuses a channel-bound entry across actors and restart without duplicate for
 	const provider = registerFauxProvider();
 	let bot!: FeishuBot;
 	let cardSequence = 0;
-	sdk.create.mockImplementation(async (request) => ({
-		code: 0,
-		data: {
-			message_id:
-				(request as { data: { msg_type: string } }).data.msg_type === "interactive"
-					? ++cardSequence === 1
-						? "entry"
-						: `form-${cardSequence - 1}`
-					: "text-reply",
-		},
-	}));
+	sdk.create.mockImplementation(async (request) => {
+		const data = (request as { data: { msg_type: string; content: string } }).data;
+		const isPromptCard =
+			data.msg_type === "interactive" &&
+			(data.content.includes("prompt_open") || data.content.includes("prompt_form"));
+		return {
+			code: 0,
+			data: {
+				message_id: isPromptCard ? (++cardSequence === 1 ? "entry" : `form-${cardSequence - 1}`) : "run-reply",
+			},
+		};
+	});
 	const rewrite = vi.fn(async (input: string) => suggestion(`优化后的任务：${input}`));
 	const config = { ...loadConfigForDiagnostics({}), controlDir: join(root, "control") };
 	const makeRuntime = () =>
@@ -727,7 +737,11 @@ it("reuses a channel-bound entry across actors and restart without duplicate for
 	const cards = () =>
 		sdk.create.mock.calls
 			.map(([request]) => request as { data: { msg_type: string; content: string } })
-			.filter((r) => r.data.msg_type === "interactive");
+			.filter(
+				(r) =>
+					r.data.msg_type === "interactive" &&
+					(r.data.content.includes("prompt_open") || r.data.content.includes("prompt_form")),
+			);
 	try {
 		await runtime.start();
 		await sdk.feishu.get("im.message.receive_v1")!({
@@ -837,7 +851,14 @@ it("reuses a channel-bound entry across actors and restart without duplicate for
 		expect(ids.size).toBe(2);
 		expect(rewrite).toHaveBeenCalledTimes(2);
 		expect(provider.state.callCount).toBe(3);
-		expect(sdk.patchCard).toHaveBeenCalledTimes(7);
+		const formPatches = sdk.patchCard.mock.calls.filter(([patch]) =>
+			(patch as { path: { message_id: string } }).path.message_id.startsWith("form-"),
+		);
+		const runPatches = sdk.patchCard.mock.calls.filter(
+			([patch]) => (patch as { path: { message_id: string } }).path.message_id === "run-reply",
+		);
+		expect(formPatches).toHaveLength(7);
+		expect(runPatches).toHaveLength(3);
 		for (const [patch] of sdk.patchCard.mock.calls)
 			expect((patch as { path: { message_id: string } }).path.message_id).not.toBe("entry");
 	} finally {

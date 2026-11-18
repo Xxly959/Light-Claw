@@ -15,6 +15,8 @@ export const TOOL_CAPABILITIES: Readonly<Record<string, readonly ToolCapability[
 	edit: ["fs:write", "fs:read"],
 	bash: ["exec"],
 	attach: ["upload", "fs:read"],
+	memory_search: ["fs:read"],
+	memory_lint: ["fs:read"],
 	goal_progress: ["goal:control"],
 	goal_complete: ["goal:control"],
 };

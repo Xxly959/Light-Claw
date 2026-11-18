@@ -27,6 +27,11 @@ export function formatGoalStatus(goal: GoalState | undefined): string {
 		`最近进展：${goal.lastProgress ?? "暂无"}`,
 	];
 	if (goal.pauseReason) lines.push(`暂停原因：${goal.pauseReason}`);
+	if (goal.usage) {
+		lines.push(
+			`累计用量：输入 ${goal.usage.inputTokens} (含缓存命中 ${goal.usage.cacheReadTokens}) · 输出 ${goal.usage.outputTokens} · 累计成本 $${goal.usage.totalCost.toFixed(4)}${goal.usage.incompleteRuns > 0 ? `（另有 ${goal.usage.incompleteRuns} 轮缺少供应商用量）` : ""}`,
+		);
+	}
 	if (goal.evidence.length > 0) lines.push(`最近证据：${goal.evidence.at(-1)}`);
 	const report = goal.verificationHistory.at(-1);
 	if (report)

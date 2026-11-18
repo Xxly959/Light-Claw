@@ -78,6 +78,10 @@ export function summarizeToolCall(toolName: string, args: Record<string, unknown
 		const command = stringField(args, "command");
 		return command ? `bash: ${singleLine(command, 200)}` : "bash: (无命令)";
 	}
+	if (toolName === "memory_search") {
+		const query = stringField(args, "query");
+		return query ? `memory_search: ${singleLine(query, 120)}` : "memory_search";
+	}
 	const pathTarget = stringField(args, "path") ?? stringField(args, "file_path");
 	if (pathTarget) return `${toolName}: ${singleLine(pathTarget, 200)}`;
 	return toolName;

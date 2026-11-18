@@ -25,6 +25,10 @@
 
 ### Added
 
+- Add Feishu Card JSON 2.0 interactive run, goal-status, and approval cards (`src/feishu-cards.ts`) with throttled `im.v1.message.patch` updates (`LIGHTCLAW_FEISHU_CARD_PATCH_MS`) and actor-authenticated `run_stop`, `goal_control` (`confirm`, `pause`, `resume`, `cancel`), and `approval_decide` (`approve`, `deny`) callbacks.
+- Add model pricing overrides and token cost governance (`src/pricing.ts`): `LIGHTCLAW_MODEL_PRICING_JSON` custom per-million rates and multipliers, `LIGHTCLAW_RUN_MAX_COST`, cumulative `GoalState.usage` tracking with `LIGHTCLAW_GOAL_MAX_COST` circuit breaker, `LIGHTCLAW_CACHE_READ_TOKEN_WEIGHT` run-token weighting, and cache-hit ratio reporting.
+- Add closed-loop layered memory tools and runtime abstention guard (`src/memory/`): `memory_search` with content-first tiering and per-file round-robin diversification, `memory_lint` deterministic checks for index byte/char budgets, escaping/dangling links, orphan notes, duplicate rules, and `supersedes` chains, priority promotion of `[rule]` / `[supersedes: ...]` entries when `MEMORY.md` exceeds 4 KiB, and `withMemoryAbstentionGuard` (`LIGHTCLAW_MEMORY_ABSTENTION_GUARD`) with lossless draft usage accounting and `memory_guard_triggered` run audit events.
+
 - Add a reusable Feishu task-entry card (`任务入口` or `/prompt-entry`) that opens fresh actor-bound forms without model calls, with persisted chat/card binding and callback deduplication across restart.
 
 - Support explicitly selected custom gateway model definitions through `LIGHTCLAW_MODELS_FILE`, using the upstream ModelRegistry schema without substituting a built-in model ID.
@@ -69,6 +73,8 @@
 
 ### Changed
 
+- Split `src/agent.ts` and `src/runtime.ts` orchestration concerns into focused modules (`src/memory-loader.ts`, `src/prompt-builder.ts`, `src/run-presenter.ts`, `src/chat-context.ts`, `src/prompt-workflow.ts`), remove residual `any` casts, and enable concise Markdown formatting guidance on Feishu.
+
 - Redesign optional Feishu rewriting as task-aware structured suggestions with visible changes, assumptions and questions, target capability evidence, protected-literal checks and a separate tool-free constraint review. Only confirmed editable text reaches the Agent. Add stable evidence, failure reporting and completion checks to the Agent system instructions.
 
 - Replace Feishu rewrite-and-execute with an editable preview and explicit confirmation. Preserve actor/chat/card/expiry binding and restart deduplication; only final confirmed text enters the Agent session, with no original prompt or rewrite traffic. Long results use bounded sequential editable fields.
@@ -92,6 +98,9 @@
 - Limit automatic memory injection to 4 KiB of complete lines per global or channel index, with on-demand Markdown notes and source lookups in channel logs. Reject symbolic links and non-regular files for injected indexes.
 
 ### Fixed
+
+- Write and edit workspace files in 48 KiB UTF-8 safe chunks to a sibling temporary file followed by atomic `mv -f` (`src/tools/atomic-write.ts`), eliminating `ARG_MAX` (`E2BIG`) failures on >128 KiB payloads and non-atomic truncation while keeping `docker-supervisor.py` stdin reserved for liveness heartbeats.
+- Archive truncated `bash` outputs under `<channelDir>/scratch/.tool-logs/` with anti-symlink checks and executor-visible notice paths so Docker tools can inspect full logs, and emit usage summaries on zero-cost gateways whenever token consumption is reported.
 
 - Reject missing or non-directory workspace/control backup roots before creating locks or output, and fail on unreadable subtrees instead of silently producing an incomplete successful backup.
 

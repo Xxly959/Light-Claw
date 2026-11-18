@@ -19,7 +19,8 @@ export interface RunAuditEvent {
 		| "approval_maintenance"
 		| "recovery_decided"
 		| "fault_raised"
-		| "prompt_optimization";
+		| "prompt_optimization"
+		| "memory_guard_triggered";
 	modelAttempt?: ModelAttempt;
 	channelId: string;
 	attemptId?: string;

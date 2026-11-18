@@ -167,23 +167,29 @@ export function logUsageSummary(
 		return `${(count / 1000000).toFixed(1)}M`;
 	};
 
+	const totalInput = usage.input + usage.cacheRead + usage.cacheWrite;
+	const cacheHitPct = totalInput > 0 ? ((usage.cacheRead / totalInput) * 100).toFixed(1) : "0.0";
 	const lines: string[] = [];
 	lines.push("*Usage Summary*");
 	lines.push(`Tokens: ${usage.input.toLocaleString()} in, ${usage.output.toLocaleString()} out`);
 	if (usage.cacheRead > 0 || usage.cacheWrite > 0) {
-		lines.push(`Cache: ${usage.cacheRead.toLocaleString()} read, ${usage.cacheWrite.toLocaleString()} write`);
+		lines.push(
+			`Cache: ${usage.cacheRead.toLocaleString()} read (${cacheHitPct}% hit), ${usage.cacheWrite.toLocaleString()} write`,
+		);
 	}
 	if (contextTokens && contextWindow) {
 		const contextPercent = ((contextTokens / contextWindow) * 100).toFixed(1);
 		lines.push(`Context: ${formatTokens(contextTokens)} / ${formatTokens(contextWindow)} (${contextPercent}%)`);
 	}
-	lines.push(
-		`Cost: $${usage.cost.input.toFixed(4)} in, $${usage.cost.output.toFixed(4)} out` +
-			(usage.cacheRead > 0 || usage.cacheWrite > 0
-				? `, $${usage.cost.cacheRead.toFixed(4)} cache read, $${usage.cost.cacheWrite.toFixed(4)} cache write`
-				: ""),
-	);
-	lines.push(`*Total: $${usage.cost.total.toFixed(4)}*`);
+	if (usage.cost.total > 0) {
+		lines.push(
+			`Cost: $${usage.cost.input.toFixed(4)} in, $${usage.cost.output.toFixed(4)} out` +
+				(usage.cacheRead > 0 || usage.cacheWrite > 0
+					? `, $${usage.cost.cacheRead.toFixed(4)} cache read, $${usage.cost.cacheWrite.toFixed(4)} cache write`
+					: ""),
+		);
+		lines.push(`*Total: $${usage.cost.total.toFixed(4)}*`);
+	}
 
 	const summary = lines.join("\n");
 

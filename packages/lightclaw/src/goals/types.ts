@@ -84,6 +84,22 @@ export interface GoalCompletionOutcome {
 	committed: boolean;
 }
 
+export interface GoalUsageSummary {
+	inputTokens: number;
+	outputTokens: number;
+	cacheReadTokens: number;
+	totalCost: number;
+	incompleteRuns: number;
+}
+
+export interface GoalCycleUsage {
+	inputTokens: number;
+	outputTokens: number;
+	cacheReadTokens?: number;
+	cost: number;
+	usageIncomplete?: boolean;
+}
+
 export interface GoalState {
 	schemaVersion: 2;
 	ownerUserId: string;
@@ -107,6 +123,7 @@ export interface GoalState {
 	progressVersion: number;
 	lastProgress?: string;
 	evidence: string[];
+	usage?: GoalUsageSummary;
 	createdAt: string;
 	updatedAt: string;
 	completedAt?: string;
@@ -117,4 +134,5 @@ export interface GoalLimits {
 	maxCycles: number;
 	maxFailures: number;
 	maxStaleCycles: number;
+	maxCost?: number;
 }

@@ -1,20 +1,15 @@
 import { randomBytes } from "node:crypto";
 import { rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import type { AgentTool } from "@mariozechner/pi-agent-core";
 import { Type } from "typebox";
 import { releaseArchiveReservation, reserveArchiveBytes } from "../resource-policy.js";
-import { type Executor, MAX_EXEC_TIMEOUT_SECONDS } from "../sandbox.js";
+import {
+	type Executor,
+	MAX_EXEC_TIMEOUT_SECONDS,
+	resolveSafeToolArchiveFile,
+	type ToolArchiveConfig,
+} from "../sandbox.js";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult, truncateTail } from "./truncate.js";
-
-/**
- * Generate a unique temp file path for bash output
- */
-function getTempFilePath(): string {
-	const id = randomBytes(8).toString("hex");
-	return join(tmpdir(), `lightclaw-bash-${id}.log`);
-}
 
 const bashSchema = Type.Object({
 	label: Type.String({ description: "Brief description of what this command does (shown to user)" }),
@@ -31,9 +26,10 @@ const bashSchema = Type.Object({
 interface BashToolDetails {
 	truncation?: TruncationResult;
 	fullOutputPath?: string;
+	visibleOutputPath?: string;
 }
 
-export function createBashTool(executor: Executor): AgentTool<typeof bashSchema> {
+export function createBashTool(executor: Executor, archiveConfig?: ToolArchiveConfig): AgentTool<typeof bashSchema> {
 	return {
 		name: "bash",
 		label: "bash",
@@ -55,11 +51,15 @@ export function createBashTool(executor: Executor): AgentTool<typeof bashSchema>
 			// Apply tail truncation
 			const truncation = truncateTail(output);
 			let tempFilePath = result.fullOutputPath;
+			let visibleOutputPath = result.visibleOutputPath ?? result.fullOutputPath;
 			if (truncation.truncated && !tempFilePath) {
-				tempFilePath = getTempFilePath();
+				const id = randomBytes(8).toString("hex");
+				const target = resolveSafeToolArchiveFile(archiveConfig, `lightclaw-bash-${id}.log`);
+				tempFilePath = target.hostPath;
+				visibleOutputPath = target.visiblePath;
 				try {
 					reserveArchiveBytes(tempFilePath, Buffer.byteLength(output));
-					await writeFile(tempFilePath, output, { encoding: "utf8", signal, mode: 0o600 });
+					await writeFile(tempFilePath, output, { encoding: "utf8", signal, mode: 0o600, flag: "wx" });
 				} catch (error) {
 					await rm(tempFilePath, { force: true });
 					throw error;
@@ -76,11 +76,13 @@ export function createBashTool(executor: Executor): AgentTool<typeof bashSchema>
 				details = {
 					truncation,
 					fullOutputPath: tempFilePath,
+					visibleOutputPath,
 				};
 
-				// Build actionable notice
+				// Build actionable notice using executor-visible path so Dockerized agents can read it
+				const noticePath = visibleOutputPath ?? tempFilePath;
 				if (result.outputTruncated) {
-					outputText += `\n\n[Executor output preview was truncated. Full output: ${tempFilePath}]`;
+					outputText += `\n\n[Executor output preview was truncated. Full output: ${noticePath}]`;
 				} else {
 					const startLine = truncation.totalLines - truncation.outputLines + 1;
 					const endLine = truncation.totalLines;
@@ -88,11 +90,11 @@ export function createBashTool(executor: Executor): AgentTool<typeof bashSchema>
 					if (truncation.lastLinePartial) {
 						// Edge case: last line alone > 50KB
 						const lastLineSize = formatSize(Buffer.byteLength(output.split("\n").pop() || "", "utf-8"));
-						outputText += `\n\n[Showing last ${formatSize(truncation.outputBytes)} of line ${endLine} (line is ${lastLineSize}). Full output: ${tempFilePath}]`;
+						outputText += `\n\n[Showing last ${formatSize(truncation.outputBytes)} of line ${endLine} (line is ${lastLineSize}). Full output: ${noticePath}]`;
 					} else if (truncation.truncatedBy === "lines") {
-						outputText += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines}. Full output: ${tempFilePath}]`;
+						outputText += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines}. Full output: ${noticePath}]`;
 					} else {
-						outputText += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines} (${formatSize(DEFAULT_MAX_BYTES)} limit). Full output: ${tempFilePath}]`;
+						outputText += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines} (${formatSize(DEFAULT_MAX_BYTES)} limit). Full output: ${noticePath}]`;
 					}
 				}
 			}

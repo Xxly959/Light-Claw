@@ -5,10 +5,23 @@ import { readChannelAttachment } from "./attachments.js";
 import { ChannelQueue, type ChannelQueueOptions } from "./channel-queue.js";
 import type { DurableInbox } from "./durable-inbox.js";
 import { stableId } from "./durable-state.js";
+import {
+	buildApprovalListCard,
+	buildGoalStatusCard,
+	buildPromptClosedCard,
+	buildPromptComposerCard,
+	buildPromptEntryCard,
+	buildPromptPreviewCard,
+	buildRunCard,
+	type FeishuCardV2,
+	type RunCardView,
+} from "./feishu-cards.js";
 import { acceptFeishuResources } from "./feishu-resources.js";
+import type { GoalState } from "./goals/types.js";
 import { IdleResourceCache } from "./idle-cache.js";
 import * as log from "./log.js";
 import { observePlatformOperation } from "./platform-operations.js";
+import type { ApprovalTicket } from "./policy/approvals.js";
 import type { PromptRewriteResult } from "./prompt-rewrite.js";
 import { enqueueChatEvent } from "./queued-events.js";
 import { appendConversationLine } from "./resource-policy.js";
@@ -205,6 +218,91 @@ export class FeishuBot implements ChatTransport {
 				const channel = data.context?.open_chat_id,
 					messageId = data.context?.open_message_id,
 					user = data.operator?.open_id;
+				if (action.action === "run_stop") {
+					if (!channel || !messageId || !user) return;
+					void observePlatformOperation(
+						() =>
+							this.handler.isRunning(channel)
+								? this.handler.handleStop(channel, this, { user, origin: "platform" })
+								: this.postMessage(channel, "当前没有正在执行的任务"),
+						this.workingDir,
+						channel,
+						this.platformTimeoutMs,
+						"card-stop",
+					);
+					return { toast: { type: "info", content: "已发送停止请求，请查看群内反馈。" } };
+				}
+				if (action.action === "goal_control") {
+					if (!channel || !messageId || !user) return;
+					if (action.command === "pause" || action.command === "cancel") {
+						if (typeof data.token !== "string" || !data.token.trim() || data.token.length > 2048) return;
+						const command = action.command;
+						const controlEvent: ChatEvent = {
+							origin: "platform",
+							type: "dm",
+							channel,
+							user,
+							ts: stableId("card-goal", command, channel, messageId, user, data.token),
+							text: `/goal ${command}`,
+						};
+						void observePlatformOperation(
+							() => this.handler.handleEvent(controlEvent, this),
+							this.workingDir,
+							channel,
+							this.platformTimeoutMs,
+							"goal-control",
+						);
+						return { toast: { type: "info", content: "已收到目标控制请求，请查看群内反馈。" } };
+					}
+					if (action.command === "resume") {
+						if (typeof data.token !== "string" || !data.token.trim() || data.token.length > 2048) return;
+						return this.enqueueCardEvent({
+							origin: "platform",
+							type: "dm",
+							channel,
+							user,
+							ts: stableId("card-goal-resume", channel, messageId, user, data.token),
+							text: "/goal resume",
+						});
+					}
+					if (
+						action.command === "confirm" &&
+						typeof action.goalId === "string" &&
+						/^[A-Za-z0-9_-]{1,128}$/.test(action.goalId) &&
+						typeof action.attemptId === "string" &&
+						/^[A-Za-z0-9_-]{1,128}$/.test(action.attemptId)
+					) {
+						return this.enqueueCardEvent({
+							origin: "platform",
+							type: "dm",
+							channel,
+							user,
+							ts: stableId("card-goal-confirm", action.goalId, action.attemptId, user, messageId),
+							text: `/goal confirm ${action.goalId} ${action.attemptId}`,
+						});
+					}
+					return;
+				}
+				if (action.action === "approval_decide") {
+					if (
+						!channel ||
+						!messageId ||
+						!user ||
+						(action.decision !== "approve" && action.decision !== "deny") ||
+						typeof action.ticketId !== "string" ||
+						!/^(?:[a-f0-9]{8}|[a-f0-9]{32})$/.test(action.ticketId)
+					)
+						return;
+					return this.enqueueCardEvent({
+						origin: "platform",
+						type: "dm",
+						channel,
+						user,
+						ts: stableId("card-approval", action.decision, action.ticketId, user, messageId),
+						text:
+							action.decision === "approve" ? `/approve ${action.ticketId}` : `/approve deny ${action.ticketId}`,
+					});
+				}
 				if (action.action === "prompt_open") {
 					if (
 						!channel ||
@@ -345,83 +443,50 @@ export class FeishuBot implements ChatTransport {
 		return Array.from(this.channels.values());
 	}
 
-	async postPromptEntryCard(channel: string, entryId: string): Promise<string> {
-		if (!/^[a-f0-9]{64}$/.test(entryId)) throw new Error("非法任务入口ID");
-		const card = {
-			schema: "2.0",
-			config: { enable_forward: false },
-			header: { title: { tag: "plain_text", content: "LightClaw 任务入口" } },
-			body: {
-				elements: [
-					{
-						tag: "markdown",
-						content:
-							"可将此卡片置顶。每次点击“输入任务”打开一张属于你的新表单，再选择原文发送或优化后发送。打开表单不调用模型；表单内容仍发到本群，其他成员可见。",
-					},
-					{
-						tag: "button",
-						type: "primary",
-						text: { tag: "plain_text", content: "输入任务" },
-						behaviors: [{ type: "callback", value: { action: "prompt_open", entryId } }],
-					},
-				],
-			},
-		};
+	private async postInteractiveCard(channel: string, card: FeishuCardV2, errorLabel: string): Promise<string> {
 		const result = await this.client.im.v1.message.create({
 			params: { receive_id_type: "chat_id" },
 			data: { receive_id: channel, msg_type: "interactive", content: JSON.stringify(card) },
 		});
-		if (result.code !== 0 || !result.data?.message_id) throw new Error("任务入口发送失败");
+		if (result.code !== 0 || !result.data?.message_id) {
+			throw new Error(`${errorLabel}: ${result.code} ${result.msg ?? "missing message_id"}`);
+		}
 		return result.data.message_id;
 	}
 
+	private async patchInteractiveCard(messageId: string, card: FeishuCardV2, errorLabel: string): Promise<void> {
+		if (!messageId) throw new Error(`${errorLabel}: message_id missing`);
+		const result = await this.client.im.v1.message.patch({
+			path: { message_id: messageId },
+			data: { content: JSON.stringify(card) },
+		});
+		if (result.code !== 0) {
+			throw new Error(`${errorLabel}: ${result.code} ${result.msg ?? ""}`.trim());
+		}
+	}
+
+	async postRunCard(channel: string, view: RunCardView): Promise<string> {
+		return this.postInteractiveCard(channel, buildRunCard(view), "执行卡片发送失败");
+	}
+
+	async patchRunCard(_channel: string, messageId: string, view: RunCardView): Promise<void> {
+		await this.patchInteractiveCard(messageId, buildRunCard(view), "执行卡片更新失败");
+	}
+
+	async postGoalCard(channel: string, goal: GoalState | undefined, message?: string): Promise<string> {
+		return this.postInteractiveCard(channel, buildGoalStatusCard(goal, message), "目标卡片发送失败");
+	}
+
+	async postApprovalCard(channel: string, tickets: readonly ApprovalTicket[], summaryText: string): Promise<string> {
+		return this.postInteractiveCard(channel, buildApprovalListCard(tickets, summaryText), "审批卡片发送失败");
+	}
+
+	async postPromptEntryCard(channel: string, entryId: string): Promise<string> {
+		return this.postInteractiveCard(channel, buildPromptEntryCard(entryId), "任务入口发送失败");
+	}
+
 	async postPromptComposerCard(channel: string, draftId: string, initialInput: string): Promise<string> {
-		if (!/^[a-f0-9]{64}$/.test(draftId) || initialInput.length > 1000) throw new Error("非法提示词表单");
-		const button = (optimize: boolean) => ({
-			tag: "button",
-			name: optimize ? "rewrite_preview" : "direct_send",
-			type: optimize ? "default" : "primary",
-			text: { tag: "plain_text", content: optimize ? "优化并预览" : "原文发送" },
-			form_action_type: "submit",
-			behaviors: [{ type: "callback", value: { action: "prompt_submit", draftId, optimize } }],
-		});
-		const card = {
-			schema: "2.0",
-			config: { enable_forward: false },
-			header: { title: { tag: "plain_text", content: "输入提示词" } },
-			body: {
-				elements: [
-					{
-						tag: "markdown",
-						content:
-							"原文发送：直接执行你的输入。优化并预览：只改写并展示可编辑结果，修改后点击“确认发送”才执行。原文和改写过程不进入Agent会话上下文；仅最终确认文本进入。每张表单仅提交一次；新任务或切换发送方式请从任务入口重新打开。仅创建者可提交，有效期30分钟。",
-					},
-					{
-						tag: "form",
-						name: "prompt_form",
-						elements: [
-							{
-								tag: "input",
-								name: "prompt_input",
-								input_type: "multiline_text",
-								required: true,
-								max_length: 1000,
-								default_value: initialInput,
-								placeholder: { tag: "plain_text", content: "请输入提示词（最多1000字符）" },
-							},
-							button(false),
-							button(true),
-						],
-					},
-				],
-			},
-		};
-		const result = await this.client.im.v1.message.create({
-			params: { receive_id_type: "chat_id" },
-			data: { receive_id: channel, msg_type: "interactive", content: JSON.stringify(card) },
-		});
-		if (result.code !== 0 || !result.data?.message_id) throw new Error("提示词表单发送失败");
-		return result.data.message_id;
+		return this.postInteractiveCard(channel, buildPromptComposerCard(draftId, initialInput), "提示词表单发送失败");
 	}
 
 	async showPromptPreviewCard(
@@ -432,91 +497,12 @@ export class FeishuBot implements ChatTransport {
 		originalInput?: string,
 		details?: PromptRewriteResult,
 	): Promise<void> {
-		if (!messageId || !/^[a-f0-9]{64}$/.test(draftId) || !input.trim() || input.length > 12000)
-			throw new Error("非法提示词预览");
-		// Feishu input fields are bounded at 1000 UTF-16 units here. Never split a surrogate pair.
-		const parts: string[] = [];
-		for (let start = 0; start < input.length; ) {
-			let end = Math.min(start + 1000, input.length);
-			if (end < input.length && /[\uD800-\uDBFF]/.test(input[end - 1]) && /[\uDC00-\uDFFF]/.test(input[end])) end--;
-			parts.push(input.slice(start, end));
-			start = end;
-		}
-		const removePunctuation = (text: string) => text.replace(/[\p{P}\s]/gu, "");
-		const changeNotice =
-			originalInput === undefined
-				? ""
-				: input === originalInput
-					? "模型返回了原文，未提供改写。你仍可自行编辑后确认发送。\n"
-					: removePunctuation(input) === removePunctuation(originalInput)
-						? "仅调整了标点或空白，没有内容细化，请检查是否满足需求。\n"
-						: "";
-		const card = {
-			schema: "2.0",
-			config: { enable_forward: false },
-			header: { title: { tag: "plain_text", content: "优化结果预览（尚未执行）" } },
-			body: {
-				elements: [
-					{
-						tag: "markdown",
-						content: `${changeNotice}请检查并修改下方提示词，点击“确认发送”后才交给Agent执行。只有最终确认文本进入会话上下文。有效期沿用原表单的30分钟，仅创建者可确认。${parts.length > 1 ? "长文本按顺序分段编辑，发送时直接拼接，不自动插入换行。" : ""}`,
-					},
-					...(details
-						? [
-								{
-									tag: "div",
-									text: {
-										tag: "plain_text",
-										content: [
-											`任务类型：${details.taskType}`,
-											`改动说明（模型建议）：\n${details.changes.join("\n")}`,
-											`假设：${details.assumptions.length ? details.assumptions.join("；") : "无"}`,
-											`待确认信息：${details.openQuestions.length ? details.openQuestions.join("；") : "无"}`,
-											"以上说明不随任务发送。请把需要保留的补充信息写进下方提示词。",
-										].join("\n\n"),
-									},
-								},
-							]
-						: []),
-					{
-						tag: "form",
-						name: "prompt_preview_form",
-						elements: [
-							...parts.map((part, i) => ({
-								tag: "input",
-								name: i === 0 ? "prompt_input" : `prompt_input_${i + 1}`,
-								input_type: "multiline_text",
-								required: parts.length === 1,
-								max_length: 1000,
-								default_value: part,
-								label: {
-									tag: "plain_text",
-									content:
-										parts.length === 1
-											? "优化后的提示词（可编辑）"
-											: `优化后的提示词 ${i + 1}/${parts.length}（可编辑）`,
-								},
-							})),
-							{
-								tag: "button",
-								name: "confirm_send",
-								type: "primary",
-								text: { tag: "plain_text", content: "确认发送" },
-								form_action_type: "submit",
-								behaviors: [
-									{ type: "callback", value: { action: "prompt_confirm", draftId, inputParts: parts.length } },
-								],
-							},
-						],
-					},
-				],
-			},
-		};
-		const result = await this.client.im.v1.message.patch({
-			path: { message_id: messageId },
-			data: { content: JSON.stringify(card) },
-		});
-		if (result.code !== 0) throw new Error("提示词预览更新失败");
+		if (!messageId) throw new Error("非法提示词预览");
+		await this.patchInteractiveCard(
+			messageId,
+			buildPromptPreviewCard(draftId, input, originalInput, details),
+			"提示词预览更新失败",
+		);
 	}
 
 	async closePromptComposerCard(
@@ -526,27 +512,7 @@ export class FeishuBot implements ChatTransport {
 		reason?: string,
 	): Promise<void> {
 		if (!messageId) throw new Error("输入表单消息ID缺失");
-		const card = {
-			schema: "2.0",
-			config: { enable_forward: false },
-			header: { title: { tag: "plain_text", content: state === "submitted" ? "提示词已提交" : "提示词未执行" } },
-			body: {
-				elements: [
-					{
-						tag: "markdown",
-						content:
-							state === "submitted"
-								? "输入表单已收起，正在处理本次提交（不代表任务完成）。下一项任务请点击置顶任务入口中的“输入任务”。"
-								: `${reason ?? "本次任务未执行。"} 输入表单已收起；请点击任务入口的“输入任务”新建表单。`,
-					},
-				],
-			},
-		};
-		const result = await this.client.im.v1.message.patch({
-			path: { message_id: messageId },
-			data: { content: JSON.stringify(card) },
-		});
-		if (result.code !== 0) throw new Error("输入表单状态更新失败");
+		await this.patchInteractiveCard(messageId, buildPromptClosedCard(state, reason), "输入表单状态更新失败");
 	}
 
 	async postMessage(channel: string, text: string): Promise<string> {

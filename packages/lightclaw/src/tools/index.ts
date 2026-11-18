@@ -1,7 +1,9 @@
 import type { AgentTool } from "@mariozechner/pi-agent-core";
 import type { GoalStore } from "../goals/store.js";
 import type { GoalVerificationRuntime } from "../goals/types.js";
-import type { Executor } from "../sandbox.js";
+import { createMemoryLintTool, type MemoryScopeConfig } from "../memory/layout-lint.js";
+import { createMemorySearchTool, type MemoryRetrievalTracker } from "../memory/search.js";
+import type { Executor, ToolArchiveConfig } from "../sandbox.js";
 import { createAttachTool, type UploadFunction } from "./attach.js";
 import { createBashTool } from "./bash.js";
 import { createEditTool } from "./edit.js";
@@ -9,18 +11,42 @@ import { createGoalTools } from "./goal.js";
 import { createReadTool } from "./read.js";
 import { createWriteTool } from "./write.js";
 
+export interface MemoryToolsConfig {
+	scope: MemoryScopeConfig;
+	tracker?: MemoryRetrievalTracker;
+}
+
 export function createLightClawTools(
 	executor: Executor,
 	goalStore: GoalStore,
 	upload: UploadFunction,
 	runtime: () => GoalVerificationRuntime,
+	archiveConfig?: ToolArchiveConfig,
+	memoryConfig?: MemoryToolsConfig,
 ): AgentTool[] {
-	return [
-		createReadTool(executor),
-		createBashTool(executor),
+	const readTool = createReadTool(executor);
+	const trackedReadTool: AgentTool<typeof readTool.parameters> = memoryConfig?.tracker
+		? {
+				...readTool,
+				execute: async (id, args, signal, onUpdate) => {
+					const result = await readTool.execute(id, args, signal, onUpdate);
+					memoryConfig.tracker?.recordReadPath(args.path);
+					return result;
+				},
+			}
+		: readTool;
+
+	const tools: AgentTool[] = [
+		trackedReadTool,
+		createBashTool(executor, archiveConfig),
 		createEditTool(executor),
 		createWriteTool(executor),
 		createAttachTool(upload),
 		...createGoalTools(goalStore, runtime),
 	];
+	if (memoryConfig) {
+		tools.push(createMemorySearchTool(memoryConfig.scope, memoryConfig.tracker));
+		tools.push(createMemoryLintTool(memoryConfig.scope));
+	}
+	return tools;
 }
