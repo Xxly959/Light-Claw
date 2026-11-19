@@ -1,0 +1,152 @@
+name: Deploy LightClaw
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-lightclaw-prod
+  cancel-in-progress: false
+
+jobs:
+  build-verify-and-deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install build system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev rsync
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build workspace packages
+        run: npm run build
+
+      - name: Verify build preserves pinned model catalog
+        run: git diff --exit-code -- packages/ai/src/models.generated.ts
+
+      - name: Run static checks
+        run: npm run check
+
+      - name: Run LightClaw offline regressions
+        run: npm run test --workspace lightclaw
+
+      - name: Validate deploy secrets
+        if: github.repository == 'Xxly959/Light-Claw'
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          for name in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS; do
+            if [ -z "${!name:-}" ]; then
+              echo "Missing required repository secret: ${name}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Prepare SSH credentials
+        if: github.repository == 'Xxly959/Light-Claw'
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$HOME/.ssh"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/deploy_key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/deploy_key" "$HOME/.ssh/known_hosts"
+
+      - name: Sync build artifacts and source to server
+        if: github.repository == 'Xxly959/Light-Claw'
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+        run: |
+          set -euo pipefail
+          SSH_CMD="ssh -i $HOME/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts -o BatchMode=yes"
+          rsync -az --stats \
+            -e "$SSH_CMD" \
+            --exclude='node_modules' \
+            --exclude='lightclaw-data' \
+            --exclude='lightclaw-control' \
+            --exclude='.env*' \
+            package.json package-lock.json tsconfig.base.json tsconfig.json biome.json scripts packages \
+            "${DEPLOY_USER}@${DEPLOY_HOST}:~/Light-Claw/"
+
+      - name: Install changed deps, restart service, and verify health
+        if: github.repository == 'Xxly959/Light-Claw'
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+        run: |
+          set -euo pipefail
+          ssh -i "$HOME/.ssh/deploy_key" \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+            -o BatchMode=yes \
+            "${DEPLOY_USER}@${DEPLOY_HOST}" bash -s <<'REMOTE'
+          set -euo pipefail
+          APP_DIR="$HOME/Light-Claw"
+          CACHE_DIR="$HOME/.cache"
+          LOCK_HASH_FILE="$CACHE_DIR/lightclaw-package-lock.sha256"
+          mkdir -p "$CACHE_DIR"
+          cd "$APP_DIR"
+
+          NEW_HASH="$(sha256sum package-lock.json | awk '{print $1}')"
+          OLD_HASH="$(cat "$LOCK_HASH_FILE" 2>/dev/null || true)"
+          if [ "$NEW_HASH" != "$OLD_HASH" ] || [ ! -x "$APP_DIR/node_modules/.bin/tsx" ]; then
+            echo "Lockfile changed or tsx missing; running HUSKY=0 npm ci..."
+            HUSKY=0 npm ci
+            printf '%s\n' "$NEW_HASH" > "$LOCK_HASH_FILE"
+          else
+            echo "package-lock.json unchanged; skipping npm ci."
+          fi
+
+          sudo systemctl restart lightclaw
+
+          for i in $(seq 1 15); do
+            sleep 2
+            if systemctl is-active --quiet lightclaw; then
+              HEALTH_JSON="$("$APP_DIR/node_modules/.bin/tsx" packages/lightclaw/src/main.ts --health=./lightclaw-data --control=./lightclaw-control || true)"
+              echo "Health check attempt ${i}: ${HEALTH_JSON}"
+              if printf '%s' "$HEALTH_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("healthy") is True else 1)' 2>/dev/null; then
+                echo "LightClaw deployment verified healthy."
+                exit 0
+              fi
+            fi
+          done
+
+          echo "LightClaw failed health verification after restart." >&2
+          systemctl status lightclaw --no-pager >&2 || true
+          journalctl -u lightclaw -n 40 --no-pager >&2 || true
+          exit 1
+          REMOTE
+
+      - name: Cleanup SSH credentials
+        if: always()
+        run: rm -f "$HOME/.ssh/deploy_key" "$HOME/.ssh/known_hosts"
