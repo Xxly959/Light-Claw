@@ -6,14 +6,17 @@ services:
       - --character-set-server=utf8mb4
       - --collation-server=utf8mb4_0900_ai_ci
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-lightclaw_dev_root}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-lightclaw_dev_root_pass}
       MYSQL_DATABASE: ${LIGHTCLAW_MYSQL_DATABASE:-lightclaw}
+      MYSQL_USER: ${LIGHTCLAW_MYSQL_USER:-lightclaw_app}
+      MYSQL_PASSWORD: ${LIGHTCLAW_MYSQL_PASSWORD:-lightclaw_dev_app_pass}
     ports:
-      - "${MYSQL_HOST_PORT:-13306}:3306"
+      # 仅绑定本地回环地址，防止数据库端口直接暴露到局域网或公网。
+      - "127.0.0.1:${MYSQL_HOST_PORT:-13306}:3306"
     volumes:
       - mysql_data:/var/lib/mysql
     healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u\"$$MYSQL_USER\" -p\"$$MYSQL_PASSWORD\" --silent"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -35,8 +38,8 @@ services:
       LIGHTCLAW_DB_DRIVER: ${LIGHTCLAW_DB_DRIVER:-mysql}
       LIGHTCLAW_MYSQL_HOST: mysql
       LIGHTCLAW_MYSQL_PORT: "3306"
-      LIGHTCLAW_MYSQL_USER: ${LIGHTCLAW_MYSQL_USER:-root}
-      LIGHTCLAW_MYSQL_PASSWORD: ${MYSQL_ROOT_PASSWORD:-lightclaw_dev_root}
+      LIGHTCLAW_MYSQL_USER: ${LIGHTCLAW_MYSQL_USER:-lightclaw_app}
+      LIGHTCLAW_MYSQL_PASSWORD: ${LIGHTCLAW_MYSQL_PASSWORD:-lightclaw_dev_app_pass}
       LIGHTCLAW_MYSQL_DATABASE: ${LIGHTCLAW_MYSQL_DATABASE:-lightclaw}
       LIGHTCLAW_MYSQL_POOL_SIZE: ${LIGHTCLAW_MYSQL_POOL_SIZE:-10}
       LIGHTCLAW_LLM_MODE: ${LIGHTCLAW_LLM_MODE:-mock}

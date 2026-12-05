@@ -11,9 +11,11 @@ import {
 	decodeSessionCursor,
 	encodeMessageCursor,
 	encodeSessionCursor,
+	INTERRUPTED_MESSAGE_CONTENT,
 	type MessageRecord,
 	type MessageRole,
 	normalizePageLimit,
+	type ReconciledInterruptedSession,
 	type SessionRecord,
 	type SessionRepository,
 	type SessionRepositoryHealth,
@@ -504,6 +506,93 @@ export class MysqlSessionRepository implements SessionRepository {
 			userId,
 		]);
 		return (asHeader(resRaw).affectedRows ?? 0) > 0;
+	}
+
+	async reconcileInterruptedSessions(): Promise<ReconciledInterruptedSession[]> {
+		this.assertOpen();
+		const [candidatesRaw] = await this.pool.query(
+			`SELECT s.id AS session_id, s.user_id
+			FROM sessions s
+			INNER JOIN messages m
+				ON m.session_id = s.id AND m.seq = s.message_count
+			WHERE s.message_count > 0 AND m.role = 'user'`,
+		);
+		const candidates = asRows(candidatesRaw);
+		const reconciled: ReconciledInterruptedSession[] = [];
+
+		for (const candidate of candidates) {
+			const sessionId = asString(candidate.session_id);
+			const userId = asString(candidate.user_id);
+			if (!sessionId || !userId) continue;
+
+			const conn = await this.pool.getConnection();
+			try {
+				await conn.beginTransaction();
+				const [lockedRaw] = await conn.execute(
+					"SELECT id, message_count FROM sessions WHERE id = ? AND user_id = ? FOR UPDATE",
+					[sessionId, userId],
+				);
+				const locked = asRows(lockedRaw);
+				if (locked.length === 0) {
+					await conn.rollback();
+					continue;
+				}
+				const currentCount = asNumber(locked[0].message_count);
+				if (currentCount <= 0) {
+					await conn.rollback();
+					continue;
+				}
+				const [lastRaw] = await conn.execute(
+					"SELECT seq, role, content, created_at, request_id, model_id FROM messages WHERE session_id = ? AND seq = ? LIMIT 1",
+					[sessionId, currentCount],
+				);
+				const lastRows = asRows(lastRaw);
+				if (lastRows.length === 0 || asString(lastRows[0].role) !== "user") {
+					await conn.rollback();
+					continue;
+				}
+
+				const now = new Date();
+				const assistantSeq = currentCount + 1;
+				const userContent = asString(lastRows[0].content);
+				const userCreatedAt = toIsoTimestamp(lastRows[0].created_at);
+				const requestId = asOptionalString(lastRows[0].request_id);
+				const modelId = asOptionalString(lastRows[0].model_id);
+				await conn.execute(
+					`INSERT INTO messages (
+						session_id, user_id, seq, role, content,
+						request_id, model_id, input_tokens, output_tokens, cost_usd,
+						stop_reason, created_at
+					) VALUES (?, ?, ?, 'assistant', ?, ?, ?, 0, 0, 0, 'interrupted', ?)`,
+					[sessionId, userId, assistantSeq, INTERRUPTED_MESSAGE_CONTENT, requestId ?? null, modelId ?? null, now],
+				);
+				await conn.execute("UPDATE sessions SET message_count = ?, updated_at = ? WHERE id = ? AND user_id = ?", [
+					assistantSeq,
+					now,
+					sessionId,
+					userId,
+				]);
+				await conn.commit();
+				reconciled.push({
+					sessionId,
+					userId,
+					userSeq: currentCount,
+					userContent,
+					userCreatedAt,
+					assistantSeq,
+					...(requestId ? { requestId } : {}),
+				});
+			} catch (error) {
+				try {
+					await conn.rollback();
+				} catch {}
+				throw error;
+			} finally {
+				conn.release();
+			}
+		}
+
+		return reconciled;
 	}
 
 	async healthCheck(): Promise<SessionRepositoryHealth> {

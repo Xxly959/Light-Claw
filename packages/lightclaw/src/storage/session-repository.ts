@@ -57,6 +57,18 @@ export interface AppendMessageInput {
 	stopReason?: string;
 }
 
+export const INTERRUPTED_MESSAGE_CONTENT = "[interrupted: previous run terminated before completion]";
+
+export interface ReconciledInterruptedSession {
+	sessionId: string;
+	userId: string;
+	userSeq: number;
+	userContent: string;
+	userCreatedAt: string;
+	assistantSeq: number;
+	requestId?: string;
+}
+
 export interface SessionRepositoryHealth {
 	driver: "sqlite" | "mysql";
 	ok: boolean;
@@ -79,6 +91,7 @@ export interface SessionRepository {
 		options?: { limit?: number; cursor?: string },
 	): Promise<CursorPage<MessageRecord> | undefined>;
 	deleteSessionForUser(sessionId: string, userId: string): Promise<boolean>;
+	reconcileInterruptedSessions(): Promise<ReconciledInterruptedSession[]>;
 	healthCheck(): Promise<SessionRepositoryHealth>;
 	close(): Promise<void>;
 }

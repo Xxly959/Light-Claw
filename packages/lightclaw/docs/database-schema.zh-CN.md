@@ -161,3 +161,36 @@ TMPDIR=/private/tmp npx tsx packages/lightclaw/scripts/verify-db-explain.mjs --d
 | Q2（会话游标翻页） | `SEARCH sessions USING INDEX idx_sessions_user_updated (user_id=?)` |
 | Q3（归属校验） | `SEARCH sessions USING INDEX sqlite_autoindex_sessions_1 (id=?)` |
 | Q4（消息游标翻页） | `SEARCH messages USING INDEX sqlite_autoindex_messages_1 (session_id=? AND seq>?)` |
+
+---
+
+## 6. 同会话并发写入、推理崩溃补偿与 Compose 安全配置
+
+### 6.1 同会话并发发多条消息的一致性保证
+
+当客户端向同一 `session_id` 并发发起多个 `POST /api/v1/sessions/:id/messages` 请求时，系统通过三道机制保证不乱序、不重号：
+
+1. **会话级串行队列（`HttpSessionService.serializeSession`）**：同一 `session_id` 的请求进入 Promise 链按到达顺序逐个执行，前一次推理完成并落库助手消息后，下一次推理才启动，`context.jsonl` 不会出现并发覆盖或 `user -> user` 交错。
+2. **数据库单行排他锁 + 递增序号**：每次写 `messages` 均在 MySQL `REPEATABLE READ`（`SELECT ... FOR UPDATE`）或 SQLite `BEGIN IMMEDIATE` 事务中锁定 `sessions` 行并计算 `seq = message_count + 1`。
+3. **物理唯一约束兜底**：`uk_messages_session_seq (session_id, seq)` 确保任何异常并发场景下都不会写出重复 `seq`。
+
+实测结论（[http-session-api.test.ts](../test/http-session-api.test.ts)）：同会话并发发起两条消息（第一条人为延迟 `50 ms`），实测两次推理时间窗口零重叠，SQL `messages` 的 `seq` 严格为 `1 -> 2 -> 3 -> 4`，`context.jsonl` 中的 4 条消息顺序与 SQL 完全一致。
+
+### 6.2 推理中途进程崩溃（`SIGKILL`）后的悬空消息补偿
+
+若进程在“用户消息已写库（与/或已写入 `context.jsonl`）、助手响应尚未写库”的窗口发生硬崩溃（`SIGKILL` / 断电）：
+
+1. **启动自动核对（`reconcileInterruptedSessions`）**：在 `createLightClawRuntime` 持有单实例内核锁 `instance.lock` 之后、开放 HTTP 端口之前，自动扫描末尾仍为 `role='user'` 的悬空会话；
+2. **双存储对齐**：
+   - 在 SQL 事务中追加一条 `role='assistant'`、`stop_reason='interrupted'`、`cost_usd=0` 的补偿记录（`seq = message_count + 1`）并更新 `sessions.message_count`；
+   - 若对应 `http-<session_id>/context.jsonl` 存在且末尾消息为 `user`（说明崩溃前 `SessionManager` 已把该条用户输入落盘），通过 `SessionManager.appendMessage` 补一条对应文本的中断助手记录（`stopReason='aborted'`）；若崩溃发生在写 `context.jsonl` 之前则保持原样，不插入孤儿助手消息；
+   - 补偿过程满足**幂等性**，正常已完成会话与已核对会话再次重启不会重复追加。
+3. **演进提示**：当前单机单实例下直接依赖 `instance.lock` 在启动期核对即可确认“无活跃在途推理”；多实例水平扩展后，将通过 Redis 分布式锁租约过期/异步任务状态来识别僵死任务。
+
+实测结论（[http-session-api.test.ts](../test/http-session-api.test.ts)）：拉起真实子进程并注入 `SIGKILL` 中断推理后，重启新实例自动补写 `seq=2 (stop_reason="interrupted")` 并对齐 `context.jsonl`，二次重启不重复写入，后续新消息 `seq=3, 4` 正常续接。
+
+### 6.3 Docker Compose 数据库最小权限与网络隔离
+
+- `docker-compose.yml` 中的 `mysql` 仅绑定宿主机回环地址 `127.0.0.1:13306`，避免数据库端口暴露到非本地网卡；
+- 应用容器使用专用低权限账号 `lightclaw_app`（仅授予 `lightclaw` 业务库权限），禁止使用 `root`；
+- `.env.example` 与 `docker-compose.yml` 中的默认密码和 `lc_demo_*` Key 仅供本地开发验证，公网部署前必须全部替换。

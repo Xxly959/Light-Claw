@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { httpChannelIdForSession } from "../src/http/session-service.js";
 import { createLightClawRuntime } from "../src/runtime.js";
+import { INTERRUPTED_MESSAGE_CONTENT } from "../src/storage/session-repository.js";
 import type { ChatTransport } from "../src/transport.js";
 
 const roots: string[] = [];
@@ -421,5 +422,323 @@ try {
 		});
 		expect(parsed.sseContentType).toContain("text/event-stream");
 		expect(parsed.deltaCount).toBeGreaterThanOrEqual(2);
+	});
+
+	it("同一会话并发发送两条消息时严格串行，seq 连续递增且 context.jsonl 与 messages 顺序一致", async () => {
+		const root = tempRoot();
+		const workDir = join(root, "work");
+		const controlDir = join(root, "control");
+
+		const faux = registerFauxProvider({ api: "faux-http-concurrent", provider: "faux-http-concurrent" });
+		cleanups.push(() => faux.unregister());
+
+		const timeline: Array<{ turn: number; startedAt: number; finishedAt: number; prompt: string }> = [];
+		faux.setResponses([
+			async (context) => {
+				const startedAt = Date.now();
+				await new Promise((resolve) => setTimeout(resolve, 60));
+				const finishedAt = Date.now();
+				const userCount = context.messages.filter((m) => m.role === "user").length;
+				timeline.push({ turn: userCount, startedAt, finishedAt, prompt: "first" });
+				return fauxAssistantMessage(`reply-1 (turns=${userCount})`, { stopReason: "stop" });
+			},
+			async (context) => {
+				const startedAt = Date.now();
+				await new Promise((resolve) => setTimeout(resolve, 10));
+				const finishedAt = Date.now();
+				const userCount = context.messages.filter((m) => m.role === "user").length;
+				timeline.push({ turn: userCount, startedAt, finishedAt, prompt: "second" });
+				return fauxAssistantMessage(`reply-2 (turns=${userCount})`, { stopReason: "stop" });
+			},
+		]);
+
+		const rt = await createLightClawRuntime({
+			config: buildHttpTestConfig(controlDir),
+			workingDir: workDir,
+			sandbox: { type: "host" },
+			fauxProvider: faux,
+			modelOverride: faux.getModel(),
+			createTransport: passiveHttpTransport,
+		});
+		cleanups.push(() => rt.shutdown());
+		const ops = rt.opsServer!;
+
+		const createRes = await ops.handleRequest({
+			method: "POST",
+			url: "/api/v1/sessions",
+			headers: { authorization: `Bearer ${ALICE_KEY}` },
+			body: JSON.stringify({ title: "Concurrent Session" }),
+		});
+		const sessionId = (JSON.parse(createRes.body) as { data: { id: string } }).data.id;
+
+		// 同会话同时并发触发两笔请求
+		const [res1, res2] = await Promise.all([
+			ops.handleRequest({
+				method: "POST",
+				url: `/api/v1/sessions/${sessionId}/messages`,
+				headers: { authorization: `Bearer ${ALICE_KEY}`, "x-request-id": "conc-1" },
+				body: JSON.stringify({ content: "concurrent-msg-first" }),
+			}),
+			ops.handleRequest({
+				method: "POST",
+				url: `/api/v1/sessions/${sessionId}/messages`,
+				headers: { authorization: `Bearer ${ALICE_KEY}`, "x-request-id": "conc-2" },
+				body: JSON.stringify({ content: "concurrent-msg-second" }),
+			}),
+		]);
+
+		expect(res1.status).toBe(200);
+		expect(res2.status).toBe(200);
+
+		// 两次推理时间窗不得重叠，且第二轮读取到了第一轮上下文（turns=2）
+		expect(timeline).toHaveLength(2);
+		expect(timeline[0].turn).toBe(1);
+		expect(timeline[1].turn).toBe(2);
+		expect(timeline[1].startedAt).toBeGreaterThanOrEqual(timeline[0].finishedAt);
+
+		// SQL messages 表 seq 严格 1..4 递增、无重复、无乱序
+		const histRes = await ops.handleRequest({
+			method: "GET",
+			url: `/api/v1/sessions/${sessionId}/messages`,
+			headers: { authorization: `Bearer ${ALICE_KEY}` },
+		});
+		const items = (
+			JSON.parse(histRes.body) as { data: { items: Array<{ seq: number; role: string; content: string }> } }
+		).data.items;
+		expect(items.map((m) => [m.seq, m.role])).toEqual([
+			[1, "user"],
+			[2, "assistant"],
+			[3, "user"],
+			[4, "assistant"],
+		]);
+		expect(items[0].content).toBe("concurrent-msg-first");
+		expect(items[1].content).toBe("reply-1 (turns=1)");
+		expect(items[2].content).toBe("concurrent-msg-second");
+		expect(items[3].content).toBe("reply-2 (turns=2)");
+
+		// context.jsonl 与 messages 表轮次与文本顺序完全一致
+		const contextPath = join(workDir, httpChannelIdForSession(sessionId), "context.jsonl");
+		const contextMessages = readFileSync(contextPath, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line) as { type: string; message?: { role: string; content: unknown } })
+			.filter((entry) => entry.type === "message")
+			.map((entry) => ({
+				role: entry.message!.role,
+				text:
+					typeof entry.message!.content === "string"
+						? entry.message!.content
+						: (entry.message!.content as Array<{ type: string; text?: string }>)
+								.map((part) => part.text ?? "")
+								.join(""),
+			}));
+
+		expect(contextMessages.map((m) => m.role)).toEqual(["user", "assistant", "user", "assistant"]);
+		expect(contextMessages[0].text).toContain("concurrent-msg-first");
+		expect(contextMessages[1].text).toBe("reply-1 (turns=1)");
+		expect(contextMessages[2].text).toContain("concurrent-msg-second");
+		expect(contextMessages[3].text).toBe("reply-2 (turns=2)");
+	});
+
+	it("推理中途进程 SIGKILL 崩溃后重启自动补偿 stop_reason=interrupted 并保持双存储一致", async () => {
+		const root = tempRoot();
+		const workDir = join(root, "work");
+		const controlDir = join(root, "control");
+
+		const childScript = `
+import { fauxAssistantMessage, registerFauxProvider } from "@mariozechner/pi-ai";
+import { loadConfig } from "./src/config.ts";
+import { createLightClawRuntime } from "./src/runtime.ts";
+
+const cfg = loadConfig({
+  LIGHTCLAW_TRANSPORT: "http",
+  LIGHTCLAW_CONTROL_DIR: ${JSON.stringify(controlDir)},
+  LIGHTCLAW_DB_DRIVER: "sqlite",
+  LIGHTCLAW_LLM_MODE: "mock",
+  LIGHTCLAW_HTTP_HOST: "127.0.0.1",
+  LIGHTCLAW_HTTP_PORT: "0",
+  LIGHTCLAW_HTTP_API_KEYS: ${JSON.stringify(`${ALICE_KEY}:alice`)},
+});
+const faux = registerFauxProvider({ api: "faux-sigkill-child", provider: "faux-sigkill-child" });
+faux.setResponses([
+  fauxAssistantMessage("turn-1-completed", { stopReason: "stop" }),
+  async () => {
+    process.stdout.write("__READY_TO_KILL__\\n");
+    return await new Promise(() => {});
+  },
+]);
+const rt = await createLightClawRuntime({
+  config: cfg,
+  workingDir: ${JSON.stringify(workDir)},
+  sandbox: { type: "host" },
+  fauxProvider: faux,
+  modelOverride: faux.getModel(),
+  createTransport: () => ({
+    kind: "http",
+    connectionStatus: () => "connected",
+    start: async () => {},
+    stop: async () => {},
+    getUser: (id) => ({ id, userName: id, displayName: id }),
+    getChannel: (id) => ({ id, name: id }),
+    getAllUsers: () => [],
+    getAllChannels: () => [],
+    postMessage: async () => "m",
+    updateMessage: async () => {},
+    deleteMessage: async () => {},
+    postInThread: async () => "t",
+    uploadFile: async () => {},
+    logBotResponse: () => {},
+    enqueueEvent: () => false,
+  }),
+});
+const session = await rt.sessionService.createSession("alice", { title: "Crash Test" });
+await rt.sessionService.sendMessage({
+  userId: "alice",
+  sessionId: session.id,
+  content: "turn-1-prompt",
+  requestId: "req-turn-1",
+});
+process.stdout.write("__SESSION_ID__:" + session.id + "\\n");
+await rt.sessionService.sendMessage({
+  userId: "alice",
+  sessionId: session.id,
+  content: "turn-2-will-crash",
+  requestId: "req-turn-2-crash",
+});
+`;
+
+		const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", childScript], {
+			cwd: process.cwd(),
+			env: { ...process.env, NODE_OPTIONS: "", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" },
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+
+		let stdoutBuf = "";
+		let stderrBuf = "";
+		child.stderr?.on("data", (chunk: Buffer) => {
+			stderrBuf += chunk.toString("utf8");
+		});
+
+		let sessionId = "";
+		await new Promise<void>((resolveReady, rejectReady) => {
+			const timer = setTimeout(() => {
+				child.kill("SIGKILL");
+				rejectReady(new Error(`Timed out waiting for __READY_TO_KILL__. stdout=${stdoutBuf} stderr=${stderrBuf}`));
+			}, 15_000);
+			child.stdout?.on("data", (chunk: Buffer) => {
+				stdoutBuf += chunk.toString("utf8");
+				const idMatch = stdoutBuf.match(/__SESSION_ID__:([^\n]+)/);
+				if (idMatch) sessionId = idMatch[1].trim();
+				if (stdoutBuf.includes("__READY_TO_KILL__")) {
+					clearTimeout(timer);
+					resolveReady();
+				}
+			});
+			child.once("exit", (code, sig) => {
+				clearTimeout(timer);
+				rejectReady(
+					new Error(`Child exited early code=${code} sig=${sig} stdout=${stdoutBuf} stderr=${stderrBuf}`),
+				);
+			});
+		});
+
+		expect(sessionId).toBeTruthy();
+		child.kill("SIGKILL");
+		await new Promise<void>((resolveExit) => {
+			child.once("exit", () => resolveExit());
+		});
+
+		// 崩溃后、重启前：context.jsonl 末尾停留在 turn-2-will-crash (user)
+		const contextPath = join(workDir, httpChannelIdForSession(sessionId), "context.jsonl");
+		const readContextRoles = () =>
+			readFileSync(contextPath, "utf8")
+				.trim()
+				.split("\n")
+				.map(
+					(line) =>
+						JSON.parse(line) as {
+							type: string;
+							message?: { role: string; stopReason?: string; content: unknown };
+						},
+				)
+				.filter((entry) => entry.type === "message")
+				.map((entry) => ({
+					role: entry.message!.role,
+					stopReason: entry.message!.stopReason,
+					text:
+						typeof entry.message!.content === "string"
+							? entry.message!.content
+							: (entry.message!.content as Array<{ type: string; text?: string }>)
+									.map((p) => p.text ?? "")
+									.join(""),
+				}));
+
+		const preRestartContext = readContextRoles();
+		expect(preRestartContext.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+		expect(preRestartContext[2].text).toContain("turn-2-will-crash");
+
+		// 启动新 Runtime 实例：自动执行 reconcileInterruptedSessions()
+		const rtRecovered = await createLightClawRuntime({
+			config: buildHttpTestConfig(controlDir),
+			workingDir: workDir,
+			sandbox: { type: "host" },
+			createTransport: passiveHttpTransport,
+		});
+		const opsRecovered = rtRecovered.opsServer!;
+
+		const histRes = await opsRecovered.handleRequest({
+			method: "GET",
+			url: `/api/v1/sessions/${sessionId}/messages`,
+			headers: { authorization: `Bearer ${ALICE_KEY}` },
+		});
+		expect(histRes.status).toBe(200);
+		const sqlMessages = (
+			JSON.parse(histRes.body) as {
+				data: { items: Array<{ seq: number; role: string; content: string; stop_reason?: string }> };
+			}
+		).data.items;
+		expect(sqlMessages.map((m) => `${m.seq}:${m.role}:${m.stop_reason ?? ""}`)).toEqual([
+			"1:user:",
+			"2:assistant:stop",
+			"3:user:",
+			"4:assistant:interrupted",
+		]);
+		expect(sqlMessages[3].content).toBe(INTERRUPTED_MESSAGE_CONTENT);
+
+		// context.jsonl 与 SQL messages 双存储保持严格一致
+		const postRestartContext = readContextRoles();
+		expect(postRestartContext.map((m) => m.role)).toEqual(["user", "assistant", "user", "assistant"]);
+		expect(postRestartContext[3].text).toBe(INTERRUPTED_MESSAGE_CONTENT);
+
+		// 关闭后再重启一次，验证补偿幂等，且新消息可继续推进
+		await rtRecovered.shutdown();
+		const rtAgain = await createLightClawRuntime({
+			config: buildHttpTestConfig(controlDir),
+			workingDir: workDir,
+			sandbox: { type: "host" },
+			createTransport: passiveHttpTransport,
+		});
+		cleanups.push(() => rtAgain.shutdown());
+
+		const nextTurn = await rtAgain.opsServer!.handleRequest({
+			method: "POST",
+			url: `/api/v1/sessions/${sessionId}/messages`,
+			headers: { authorization: `Bearer ${ALICE_KEY}` },
+			body: JSON.stringify({ content: "turn-3-after-recovery" }),
+		});
+		expect(nextTurn.status).toBe(200);
+		const nextBody = JSON.parse(nextTurn.body) as {
+			data: { user_message: { seq: number }; assistant_message: { seq: number; content: string } };
+		};
+		expect(nextBody.data.user_message.seq).toBe(5);
+		expect(nextBody.data.assistant_message.seq).toBe(6);
+		expect(readContextRoles().map((m) => m.role)).toEqual([
+			"user",
+			"assistant",
+			"user",
+			"assistant",
+			"user",
+			"assistant",
+		]);
 	});
 });

@@ -3878,3 +3878,28 @@ LightClaw 原有 `packages/lightclaw/Dockerfile` 仅是工具沙箱容器（Alpi
 
 实际边界：
 - 本步 Compose 验证在本地 Docker Desktop + `LIGHTCLAW_LLM_MODE=mock`（`@mariozechner/pi-ai` faux provider）下完成，未发起真实云端大模型 API 请求，亦未启用 Redis（留待第二阶段）。
+
+
+# 2026-12-05（九）：第一阶段安全加固收尾与同会话并发 / `SIGKILL` 崩溃恢复验证
+
+问题与动机：
+在进入第二阶段前需完成两项关键工程收尾：消除 Compose MySQL `root` 连接与全网卡端口暴露风险，并实际验证高并发同会话写入顺序与推理中途 `SIGKILL` 硬崩溃后的双存储自愈能力。
+
+核心实现：
+1. **Docker Compose 最小权限与网络收敛**（`docker-compose.yml`、`.env.example`、`README.md`）：
+   - `mysql` 端口绑定收敛至 `127.0.0.1:13306:3306`，仅对本地回环暴露；
+   - 新增专用数据库账号 `lightclaw_app`（仅授予 `lightclaw.*` 权限），`app` 容器与健康检查均停止使用 `root`；
+   - `.env.example` 与 `README.md` 明确标注默认密码与 `lc_demo_*` Key/Token 仅限本地使用，公网/生产部署前必须覆盖。
+2. **启动崩溃核对与双存储一致性修复**（`src/storage/{session-repository,sqlite-store,mysql-store}.ts`、`src/http/session-service.ts`、`src/runtime.ts`、`src/index.ts`、`docs/database-schema.zh-CN.md`）：
+   - `SessionRepository` 新增 `reconcileInterruptedSessions()`：SQLite `BEGIN IMMEDIATE` 与 MySQL `FOR UPDATE` 事务内为末尾悬空 `user` 消息原子补写 `stop_reason='interrupted'` 的助手补偿记录；
+   - `HttpSessionService.reconcileInterruptedSessions()` 同步检查并修复 `http-<session_id>/context.jsonl`（兼容首轮未落盘与后续轮末尾停留在 `user` 两种崩溃窗口），并在 `createLightClawRuntime` 持有单实例锁后启动期自动执行（幂等）。
+3. **新增并发与 `SIGKILL` 崩溃恢复测试**（`test/session-storage.test.ts`、`test/http-session-api.test.ts`、`docs/database-schema.zh-CN.md`）：
+   - 同会话并发两条消息测试：第一轮人为延迟 `60ms`，实测两轮推理时间窗零重叠、SQL `seq` 严格为 `1..4`、`context.jsonl` 轮次顺序完全一致；
+   - 子进程真实 `SIGKILL` 崩溃恢复测试：在第二轮推理中强杀子进程后验证 `context.jsonl` 与 SQL 停留在悬空 `user` 轮，重启新实例自动补写 `seq=4 (stop_reason="interrupted")` 并对齐 `context.jsonl`，二次重启幂等无重复，第三轮新消息 `seq=5,6` 正常续接。
+
+验证命令与观测结果：
+1. `npm run check`（仓库根目录）：退出码 `0`（Biome 检查 793 个文件 0 错误/0 警告、`tsgo --noEmit`、`check:browser-smoke`、`packages/web-ui` 检查全部通过）。
+2. `cd packages/lightclaw && TMPDIR=/private/tmp npx tsx ../../node_modules/vitest/dist/cli.js --run test/sqlite-store.test.ts test/session-storage.test.ts test/http-protocol-auth.test.ts test/http-session-api.test.ts test/ops-server.test.ts`：`Test Files 5 passed (5)`、`Tests 26 passed (26)`。
+3. 硬化的 Compose 实测（`docker compose up -d --build` → `docker compose down -v`）：
+   - `docker compose ps`：`mysql` 绑定 `127.0.0.1:13306->3306/tcp`，`app` 与 `mysql` 均为 `healthy`；
+   - `SHOW GRANTS FOR CURRENT_USER()` 确认为 `GRANT ALL PRIVILEGES ON lightclaw.* TO lightclaw_app@%`，`SELECT user FROM mysql.user;` 返回 `ERROR 1142 (42000)` 拒绝；`/readyz` 返回 `200`（`db.ok=true`）。

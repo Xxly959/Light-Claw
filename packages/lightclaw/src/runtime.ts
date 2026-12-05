@@ -926,6 +926,9 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 				modelOverride: options.modelOverride,
 			})
 		: undefined;
+	if (sessionService) {
+		await sessionService.reconcileInterruptedSessions();
+	}
 	const opsServer =
 		config.opsPort !== undefined
 			? new OpsHttpServer({

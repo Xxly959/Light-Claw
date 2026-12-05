@@ -23,6 +23,11 @@
 - Changed benchmark summaries and resource records to schema 2 with required event-loop observations.
 - Required independent holdout cases and at least five repetitions for prompt optimization, with schema 2 reports retaining every evaluation and rejection reason.
 
+### Fixed
+
+- Reconcile dangling `user` messages on startup with synthetic `stop_reason="interrupted"` assistant records across both SQL `sessions`/`messages` and channel `context.jsonl` (`reconcileInterruptedSessions`), and verify strict serialization under concurrent same-session requests plus `SIGKILL` crash recovery.
+- Harden `docker-compose.yml` MySQL binding to `127.0.0.1` with least-privilege `lightclaw_app` user (`GRANT ALL ON lightclaw.*` only) and document local-only default secret warnings in `.env.example` and root `README.md`.
+
 ### Added
 
 - Add multi-stage monorepo `Dockerfile.app`, `docker-compose.yml` (`app + mysql:8.4`), `.dockerignore`, `.env.example`, updated `config.env.example`, and verified `curl` quickstart in root `README.md`.

@@ -301,8 +301,12 @@ npx tsx packages/lightclaw/src/audit/cli.ts ./lightclaw-data --tool=bash --json
 
 ### 1. 一键启动 `app + mysql:8.4`
 
+> 安全说明：`docker-compose.yml` 中的 `mysql` 仅绑定宿主机 `127.0.0.1:13306`，应用容器通过最小权限专用账号 `lightclaw_app`（仅授予 `lightclaw` 库权限，禁止使用 `root`）连接数据库。`.env.example` 与 Compose 中的默认密码及 `lc_demo_*` Key/Token **仅限本地开发体验使用，公网或生产部署前必须在 `.env` 中全部覆盖为强随机密钥**。
+
 ```bash
 cp .env.example .env
+# 生产/公网部署请务必修改 MYSQL_ROOT_PASSWORD、LIGHTCLAW_MYSQL_PASSWORD、
+# LIGHTCLAW_HTTP_API_KEYS 与 LIGHTCLAW_OPS_AUTH_TOKEN。
 # 默认开启 LIGHTCLAW_LLM_MODE=mock（复用 @mariozechner/pi-ai faux provider，无需真实模型 Key 即可体验完整流式与持久化链路）；
 # 若需接入真实模型，在 .env 中设 LIGHTCLAW_LLM_MODE=live 并填写 OPENAI_API_KEY / DEEPSEEK_API_KEY。
 docker compose up -d --build

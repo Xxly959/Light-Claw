@@ -1,13 +1,20 @@
-import { rmSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { Api, Model } from "@mariozechner/pi-ai";
 import { type FauxProviderRegistration, fauxAssistantMessage } from "@mariozechner/pi-ai";
+import { SessionManager } from "@mariozechner/pi-coding-agent";
 import { type AgentRunner, type AgentRunnerOverrides, type AgentRunResult, releaseRunner } from "../agent.js";
 import type { GlobalRunScheduler, SchedulerLease } from "../concurrency/scheduler.js";
 import type { LightClawConfig } from "../config.js";
 import type { GoalStore } from "../goals/store.js";
 import type { SandboxConfig } from "../sandbox.js";
-import type { MessageRecord, SessionRecord, SessionRepository } from "../storage/session-repository.js";
+import {
+	INTERRUPTED_MESSAGE_CONTENT,
+	type MessageRecord,
+	type ReconciledInterruptedSession,
+	type SessionRecord,
+	type SessionRepository,
+} from "../storage/session-repository.js";
 import type { ChannelStore } from "../store.js";
 import type { ChatContext } from "../transport.js";
 import { HttpApiError } from "./protocol.js";
@@ -501,5 +508,51 @@ export class HttpSessionService {
 				controller.abort();
 			}
 		}
+	}
+
+	/**
+	 * 启动崩溃核对：为残留的悬空 user 消息补写 stop_reason="interrupted" 助手记录，
+	 * 并同步对齐通道 context.jsonl（兼容首轮未落盘与后续轮末尾停留在 user 两种崩溃窗口）。
+	 */
+	async reconcileInterruptedSessions(): Promise<ReconciledInterruptedSession[]> {
+		const reconciled = await this.options.repository.reconcileInterruptedSessions();
+		for (const item of reconciled) {
+			const channelDir = join(this.options.workingDir, httpChannelIdForSession(item.sessionId));
+			mkdirSync(channelDir, { recursive: true });
+			const contextFile = join(channelDir, "context.jsonl");
+			const sessionManager = SessionManager.open(contextFile, channelDir);
+			const loaded = sessionManager.buildSessionContext();
+			const last = loaded.messages[loaded.messages.length - 1];
+			// 首轮在助手消息到来前崩溃时 SessionManager 尚未建文件，需补齐 user + interrupted assistant 才能触发落盘。
+			if (loaded.messages.length === 0) {
+				const parsedTime = Date.parse(item.userCreatedAt);
+				sessionManager.appendMessage({
+					role: "user",
+					content: item.userContent,
+					timestamp: Number.isFinite(parsedTime) ? parsedTime : Date.now(),
+				});
+			}
+			if (loaded.messages.length === 0 || last?.role === "user") {
+				sessionManager.appendMessage({
+					role: "assistant",
+					content: [{ type: "text", text: INTERRUPTED_MESSAGE_CONTENT }],
+					api: "lightclaw-recovery",
+					provider: "system",
+					model: "recovery",
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "aborted",
+					errorMessage: "interrupted by unexpected process exit",
+					timestamp: Date.now(),
+				});
+			}
+		}
+		return reconciled;
 	}
 }

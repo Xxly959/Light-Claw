@@ -12,7 +12,7 @@ import {
 	type MysqlPoolLike,
 	MysqlSessionRepository,
 } from "../src/storage/mysql-store.js";
-import { InvalidCursorError } from "../src/storage/session-repository.js";
+import { INTERRUPTED_MESSAGE_CONTENT, InvalidCursorError } from "../src/storage/session-repository.js";
 import { SqliteControlStore, SqliteSessionRepository } from "../src/storage/sqlite-store.js";
 
 const roots: string[] = [];
@@ -131,6 +131,57 @@ describe("SqliteSessionRepository 持久化、游标分页与级联删除", () =
 		await repo.close();
 	});
 
+	it("reconcileInterruptedSessions 为悬空 user 消息幂等补写 stop_reason=interrupted 助手记录", async () => {
+		const store = new SqliteControlStore(":memory:");
+		const repo = new SqliteSessionRepository(store);
+		await repo.init();
+
+		const doneSession = await repo.createSession({ userId: "alice", title: "done" });
+		await repo.appendMessage({ sessionId: doneSession.id, userId: "alice", role: "user", content: "q1" });
+		await repo.appendMessage({
+			sessionId: doneSession.id,
+			userId: "alice",
+			role: "assistant",
+			content: "a1",
+			stopReason: "stop",
+		});
+
+		const crashSession = await repo.createSession({ userId: "alice", title: "crashed" });
+		await repo.appendMessage({
+			sessionId: crashSession.id,
+			userId: "alice",
+			role: "user",
+			content: "dangling turn",
+			requestId: "req-crash-1",
+			modelId: "faux-1",
+		});
+
+		const reconciled = await repo.reconcileInterruptedSessions();
+		expect(reconciled).toHaveLength(1);
+		expect(reconciled[0]).toMatchObject({
+			sessionId: crashSession.id,
+			userId: "alice",
+			userSeq: 1,
+			userContent: "dangling turn",
+			assistantSeq: 2,
+			requestId: "req-crash-1",
+		});
+
+		const updated = await repo.getSessionForUser(crashSession.id, "alice");
+		expect(updated?.messageCount).toBe(2);
+		const msgs = await repo.listMessagesForUser(crashSession.id, "alice");
+		expect(msgs?.items.map((m) => `${m.seq}:${m.role}:${m.stopReason ?? ""}`)).toEqual([
+			"1:user:",
+			"2:assistant:interrupted",
+		]);
+		expect(msgs?.items[1].content).toBe(INTERRUPTED_MESSAGE_CONTENT);
+
+		// 幂等性：再次执行与已完成会话均不应新增记录
+		expect(await repo.reconcileInterruptedSessions()).toEqual([]);
+		expect((await repo.getSessionForUser(doneSession.id, "alice"))?.messageCount).toBe(2);
+		store.close();
+	});
+
 	it("SQLite 核心查询均命中索引而非全表扫描", async () => {
 		const store = new SqliteControlStore(":memory:");
 		const repo = new SqliteSessionRepository(store);
@@ -169,6 +220,8 @@ function createFakeMysqlPool(
 		sessionRow?: Array<Record<string, unknown>>;
 		sessionListRows?: Array<Record<string, unknown>>;
 		messageListRows?: Array<Record<string, unknown>>;
+		danglingCandidates?: Array<{ session_id: string; user_id: string }>;
+		lastMessageRow?: Array<Record<string, unknown>>;
 		affectedRows?: number;
 		pingError?: Error;
 		throwOnInsert?: boolean;
@@ -187,8 +240,14 @@ function createFakeMysqlPool(
 			applied.push({ version: Number(params[0]), checksum: String(params[2]) });
 			return [{ affectedRows: 1 }, []];
 		}
+		if (normalized.startsWith("SELECT s.id AS session_id, s.user_id FROM sessions s INNER JOIN messages m")) {
+			return [options.danglingCandidates ?? [], []];
+		}
 		if (normalized.includes("FOR UPDATE")) {
 			return [options.lockedSessionRow ?? [], []];
+		}
+		if (normalized.startsWith("SELECT seq, role, content, created_at")) {
+			return [options.lastMessageRow ?? [], []];
 		}
 		if (normalized.startsWith("INSERT INTO messages")) {
 			if (options.throwOnInsert) throw new Error("simulated insert failure");
@@ -352,5 +411,40 @@ describe("MysqlSessionRepository 连接池、迁移与 FOR UPDATE 事务逻辑",
 		const downPool = createFakeMysqlPool({ pingError: new Error("ECONNREFUSED") });
 		const downRepo = new MysqlSessionRepository({ pool: downPool.pool });
 		expect(await downRepo.healthCheck()).toMatchObject({ driver: "mysql", ok: false });
+	});
+
+	it("MysqlSessionRepository reconcileInterruptedSessions 使用 FOR UPDATE 锁定会话并补写 interrupted", async () => {
+		const now = new Date("2026-12-05T02:00:00.000Z");
+		const fake = createFakeMysqlPool({
+			danglingCandidates: [{ session_id: "s-crash", user_id: "alice" }],
+			lockedSessionRow: [{ id: "s-crash", message_count: 1 }],
+			lastMessageRow: [
+				{
+					seq: 1,
+					role: "user",
+					content: "mysql dangling",
+					created_at: now,
+					request_id: "req-m-1",
+					model_id: "faux-1",
+				},
+			],
+		});
+		const repo = new MysqlSessionRepository({ pool: fake.pool });
+		const reconciled = await repo.reconcileInterruptedSessions();
+		expect(reconciled).toEqual([
+			{
+				sessionId: "s-crash",
+				userId: "alice",
+				userSeq: 1,
+				userContent: "mysql dangling",
+				userCreatedAt: now.toISOString(),
+				assistantSeq: 2,
+				requestId: "req-m-1",
+			},
+		]);
+		expect(fake.ops.some((o) => o.sql?.includes("FOR UPDATE"))).toBe(true);
+		expect(fake.ops.some((o) => o.sql?.includes("'interrupted'"))).toBe(true);
+		expect(fake.ops.map((o) => o.op)).toContain("commit");
+		expect(fake.ops.map((o) => o.op)).toContain("release");
 	});
 });

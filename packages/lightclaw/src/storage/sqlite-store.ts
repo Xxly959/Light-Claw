@@ -14,9 +14,11 @@ import {
 	decodeSessionCursor,
 	encodeMessageCursor,
 	encodeSessionCursor,
+	INTERRUPTED_MESSAGE_CONTENT,
 	type MessageRecord,
 	type MessageRole,
 	normalizePageLimit,
+	type ReconciledInterruptedSession,
 	type SessionRecord,
 	type SessionRepository,
 	type SessionRepositoryHealth,
@@ -1102,6 +1104,77 @@ export class SqliteControlStore {
 		return result.changes === 1;
 	}
 
+	reconcileInterruptedSessions(): ReconciledInterruptedSession[] {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		const now = new Date().toISOString();
+		const reconciled: ReconciledInterruptedSession[] = [];
+
+		this.db.exec("BEGIN IMMEDIATE;");
+		try {
+			const danglingRows = this.db
+				.prepare(
+					`SELECT s.id AS session_id, s.user_id, s.message_count,
+						m.seq AS user_seq, m.content AS user_content, m.created_at AS user_created_at,
+						m.request_id, m.model_id
+					FROM sessions s
+					INNER JOIN messages m
+						ON m.session_id = s.id AND m.seq = s.message_count
+					WHERE s.message_count > 0 AND m.role = 'user'`,
+				)
+				.all() as Array<Record<string, unknown>>;
+
+			const insertStmt = this.db.prepare(
+				`INSERT INTO messages (
+					session_id, user_id, seq, role, content,
+					request_id, model_id, input_tokens, output_tokens, cost_usd,
+					stop_reason, created_at
+				) VALUES (?, ?, ?, 'assistant', ?, ?, ?, 0, 0, 0, 'interrupted', ?)`,
+			);
+			const updateSessionStmt = this.db.prepare(
+				"UPDATE sessions SET message_count = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+			);
+
+			for (const row of danglingRows) {
+				const sessionId = asString(row.session_id);
+				const userId = asString(row.user_id);
+				const userSeq = asNumber(row.user_seq);
+				const userContent = asString(row.user_content);
+				const userCreatedAt = asString(row.user_created_at);
+				const assistantSeq = userSeq + 1;
+				const requestId = asOptionalString(row.request_id);
+				const modelId = asOptionalString(row.model_id);
+				insertStmt.run(
+					sessionId,
+					userId,
+					assistantSeq,
+					INTERRUPTED_MESSAGE_CONTENT,
+					requestId ?? null,
+					modelId ?? null,
+					now,
+				);
+				updateSessionStmt.run(assistantSeq, now, sessionId, userId);
+				reconciled.push({
+					sessionId,
+					userId,
+					userSeq,
+					userContent,
+					userCreatedAt,
+					assistantSeq,
+					...(requestId ? { requestId } : {}),
+				});
+			}
+
+			this.db.exec("COMMIT;");
+			return reconciled;
+		} catch (error) {
+			try {
+				this.db.exec("ROLLBACK;");
+			} catch {}
+			throw error;
+		}
+	}
+
 	explainQueryPlan(sql: string, ...params: SQLInputValue[]): Array<{ id: number; parent: number; detail: string }> {
 		this.assertOpen();
 		const rows = this.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<Record<string, unknown>>;
@@ -1188,6 +1261,10 @@ export class SqliteSessionRepository implements SessionRepository {
 
 	async deleteSessionForUser(sessionId: string, userId: string): Promise<boolean> {
 		return this.store.deleteSessionForUser(sessionId, userId);
+	}
+
+	async reconcileInterruptedSessions(): Promise<ReconciledInterruptedSession[]> {
+		return this.store.reconcileInterruptedSessions();
 	}
 
 	async healthCheck(): Promise<SessionRepositoryHealth> {
