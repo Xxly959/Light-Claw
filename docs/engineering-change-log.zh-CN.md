@@ -4091,4 +4091,65 @@ LightClaw 原有 `packages/lightclaw/Dockerfile` 仅是工具沙箱容器（Alpi
 - 所有压测运行于单宿主机 Docker Desktop（10 CPU / 8.32 GB）虚拟网桥与 `LIGHTCLAW_LLM_MODE=mock`，不包含真实公网 RTT 与 GPU 模型延迟；共享 `context.jsonl` 依赖单机 Named Volume。
 
 
+# 2026-12-05（十六）：飞书群聊被动上下文记录（未 `@bot` 发言入库供 `@bot` 时恢复上下文）
+
+问题与动机：
+此前 [feishu.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/feishu.ts) 的 `onMessage` 在记录 `logToFile` 之前直接 `if (!isP2p && !mentioned) return;`，导致群内用户之间未 `@机器人` 的讨论完全不会写入 `log.jsonl`，后续用户 `@机器人` 询问或让它汇总先前讨论时，模型缺少他人对话上下文（不同于 `slack.ts` 已对群内所有消息写 `log.jsonl`）。
+
+核心实现：
+1. **静默旁路记录未 `@bot` 群消息**（[feishu.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/feishu.ts)）：
+   - 将 `isP2p` / `mentioned` 判定提前到附件下载与不支持类型报错之前；对于 `!isP2p && !mentioned` 的群文本（`text`）或富文本（`post`）发言，通过独立 `seenPassiveMessageIds`（上限 `2000`）去重后写入 `<workDir>/<chatId>/log.jsonl`，直接 `return`，绝不触发回复、资源下载或 Agent 执行。
+   - 新增 `resolveNonBotMentions()`，仅在被动日志阶段将群友间的 `@_user_N` 占位符替换为对应 `@name`，保持被 `@bot` 触发消息原有 `stripAtTags()` 契约不变（含保留非 bot 提及原始字面量回归）。
+   - 增强 `rememberUser()`，从 `mentions` 列表提前学习被提及群友的 `open_id -> name` 并支持后续由 `open_id` 默认名升级为真实昵称。
+2. **文档与权限定界**（[README.md](file:///Users/x/Light-Claw/README.md)、`packages/lightclaw/CHANGELOG.md`）：
+   - 说明飞书线上环境需在开放平台开通 `im:message.group_msg`（获取群组中所有消息）权限方能收到未 `@bot` 群推送；未开通时平滑退化。
+3. **单元与端到端上下文验证**（[feishu.test.ts](file:///Users/x/Light-Claw/packages/lightclaw/test/feishu.test.ts)）：
+   - 覆盖 `resolveNonBotMentions`、未 `@` 群 `text`/`post` 静默写盘与幂等去重、未 `@` 图片/不支持消息静默忽略不报错，以及 `FeishuBot + createLightClawRuntime + faux` 模型先由两位群友未 `@bot` 讨论发版时间、再 `@bot` 总结时模型完整读取两条前序讨论并作答的端到端链路。
+
+影响文件：
+- 修改：`packages/lightclaw/src/feishu.ts`、`packages/lightclaw/test/feishu.test.ts`、`README.md`、`packages/lightclaw/CHANGELOG.md`、`docs/engineering-change-log.zh-CN.md`
+
+验证命令与观测结果：
+1. `npm run check`（仓库根目录）：退出码 `0`（Biome 检查 798 个文件 0 错误/0 警告、`tsgo --noEmit`、`check:browser-smoke`、`packages/web-ui` 检查全部通过）。
+2. `cd packages/lightclaw && TMPDIR=/private/tmp npx tsx ../../node_modules/vitest/dist/cli.js --run test/feishu.test.ts test/platform-notifications.test.ts test/platform-contract.test.ts test/feishu-cards.test.ts`：退出码 `0`，`Test Files 4 passed (4)`、`Tests 67 passed (67)`（本次未提交，等待用户决定是否需要提交）。
+
+实际边界：
+- 本改动实现的是“旁听记入上下文，被 `@bot` 时反应过来”；仍保持群聊不主动无 `@` 插话的设计。
+- 飞书真实线上能否收到未 `@bot` 群消息取决于飞书应用是否开通 `im:message.group_msg` 权限；本次测试基于离线 mock SDK 与 `faux` provider 验证，未连接真实飞书线上租户。
+
+
+# 2026-12-05（十七）：修复飞书扁平 `post` 图片消息拒收与群聊 `post`/时间容错
+
+问题与根因：
+1. **私聊发送图片触发 `当前不支持或无法解析此消息类型：post`**：
+   - 飞书客户端在私聊发送剪贴板或图文混排图片时，事件 `message_type` 常为 `post` 且 `content` 为扁平结构 `{"title":"","content":[[{"tag":"img","image_key":"img_v3_..."}]]}`（无 `zh_cn`/`en_us` 包裹）。
+   - 原 `textOfContent("post", ...)` 仅读取 `o.zh_cn?.content ?? o.en_us?.content ?? []`，导致 `text` 返回空字符串；`FeishuBot.onMessage` 也仅在 `msgType === "file" || msgType === "image"` 时提取资源，未提取 `post` 内嵌 `img`/`media`，最终 `!text && !resources.length` 命中不支持消息提示。
+   - 同时飞书图片资源默认命名为 `image.png`，但真实字节常为 JPEG/WebP/GIF；且非视觉模型（如不含 `"image"` 输入能力）此前未把已落盘附件路径追加到 `<chat_attachments>`。
+2. **群聊未 `@bot` 发送 `post` 后再 `@bot` 无法衔接上下文的排查与代码加固**：
+   - 核实本机无运行中的 `lightclaw` 进程、`packages/lightclaw/dist/feishu.js` 停留在 `Sep 9`，且自动部署工作流 `.github/workflows/deploy.yml` 仅跟踪 `main` 分支，而群聊旁听改动尚在本地 `codex/memory-retrieval` 未提交/未合并上线；此外飞书开放平台需开通 `im:message.group_msg` 并发布应用版本才会推送未 `@bot` 群消息。
+   - 代码层面同步补全未 `@bot` 群消息对扁平 `post` 文本的解析与 `create_time` 非法值容错（避免 `new Date(NaN).toISOString()` 抛 `RangeError`）。
+
+核心实现与问题排查修复：
+1. **飞书 `post` 解析与资源提取**（[feishu.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/feishu.ts)）：
+   - 新增导出 `parseFeishuPost(content, botOpenId)`（兼容扁平 `{ title, content }` 与多语言 `{ zh_cn, en_us, ja_jp }` 结构），提取 `title`、`text`/`code_block`/`md`、`a`、`at` 文本，并将 `img`/`media` 提取为有界资源列表（每条消息上限 `10` 个，校验 key 非空且 `<= 512` 字符）。
+   - 重构 `textOfContent("post", ...)` 复用 `parseFeishuPost`；新增 `isoDateFromFeishuTime()` 对非法/缺失 `create_time` 回落当前 ISO 时间。
+   - 在 `onMessage` 触发分支支持从 `post` 提取文本与 `resources`，纯图无文本时填入图片附件提示；保持触发态 `stripAtTags(rawText, botMentionKeys)` 原有契约（初次尝试将 `resolveNonBotMentions` 放入触发分支曾导致既有 `platform-contract.test.ts` 的 `只回复 AGENT-fixed。 @_user_10` 断言失败，已按原有契约回退为仅对未 `@bot` 被动日志替换 `@name`）。
+2. **图片魔数 MIME 识别与纯文本模型降级路径**（[run-presenter.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/run-presenter.ts)、[agent.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/agent.ts)）：
+   - 新增 `detectImageMimeType(bytes)` 识别 PNG/JPEG/GIF/WebP 魔数并在构建 `ImageContent` 时覆盖后缀猜测；当当前活跃模型不支持 `"image"` 输入时，额外将本地附件路径加入 `<chat_attachments>`。
+3. **单元与端到端回归**（[feishu.test.ts](file:///Users/x/Light-Claw/packages/lightclaw/test/feishu.test.ts)）：
+   - 覆盖 `parseFeishuPost` 扁平纯图/混合富文本/多语言/数量上限（10）与异常 key 过滤、`detectImageMimeType`、私聊扁平 `post` JPEG 图片下载与视觉模型 `ImageContent` 端到端链路（使用 `vi.waitFor` 等待异步 `prepareEvent` 完成），以及多轮群聊（`@bot` 首轮 → 未 `@bot` 扁平 `post` + 非法 `create_time` → 再 `@bot` 追问）上下文注入验证。
+
+影响文件：
+- 修改：`packages/lightclaw/src/feishu.ts`、`packages/lightclaw/src/run-presenter.ts`、`packages/lightclaw/src/agent.ts`、`packages/lightclaw/test/feishu.test.ts`、`packages/lightclaw/CHANGELOG.md`、`docs/engineering-change-log.zh-CN.md`
+
+验证命令与观测结果：
+1. `cd packages/lightclaw && TMPDIR=/private/tmp npx tsx ../../node_modules/vitest/dist/cli.js --run test/feishu.test.ts test/platform-notifications.test.ts test/platform-contract.test.ts test/feishu-cards.test.ts test/agent-runner.test.ts test/context-prompt.test.ts`：退出码 `0`，`Test Files 6 passed (6)`、`Tests 76 passed (76)`。
+2. `npm run check`（仓库根目录）：退出码 `0`（Biome 检查 798 个文件、自动格式化 2 个文件、0 错误/0 警告，`tsgo --noEmit`、`check:browser-smoke` 与 `packages/web-ui`（73 + 3 文件）检查全部通过；本次未提交、未合并、未 push）。
+
+实际边界：
+- 所有测试基于离线 mock Feishu SDK、`python3` 附件读写脚本与本地 `@mariozechner/pi-ai` `faux` provider；未连接真实飞书线上环境或真实公网视觉大模型 API，线上生效仍需提交并合并部署且在飞书开放平台确认 `im:message.group_msg` 权限与发布状态。
+
+
+
+
 

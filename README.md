@@ -65,7 +65,7 @@ npx tsx packages/lightclaw/src/main.ts \
   ./lightclaw-data
 ```
 
-- **飞书应用权限要求**：开启机器人能力，使用长连接订阅 `im.message.receive_v1`（接收消息）与 `card.action.trigger`（卡片交互按钮与 `/prompt` 表单回调），开通消息读取、发送与 `im.v1.message.patch` 卡片更新权限，客户端需支持飞书 Card JSON 2.0。私聊直接发送，群聊 `@机器人`。
+- **飞书应用权限要求**：开启机器人能力，使用长连接订阅 `im.message.receive_v1`（接收消息）与 `card.action.trigger`（卡片交互按钮与 `/prompt` 表单回调），开通消息读取、发送与 `im.v1.message.patch` 卡片更新权限，客户端需支持飞书 Card JSON 2.0。私聊直接发送，群聊 `@机器人`。若需机器人在群聊被 `@` 时自动结合之前未 `@` 它的群友讨论记录作答，还需在飞书开放平台开通**获取群组中所有消息**权限（`im:message.group_msg`）；未开通时会自动降级为仅记录 `@机器人` 的群消息。
 - **macOS 路径校验提示**：macOS 下 `/tmp` 为指向 `/private/tmp` 的符号链接，若在临时目录放置工作区/控制目录或运行本地测试，需显式设置 `TMPDIR=/private/tmp` 以满足控制目录无符号链接校验。
 - **无凭证运维探测与离线复现**：
   ```bash

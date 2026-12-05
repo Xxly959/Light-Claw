@@ -64,6 +64,7 @@ import { assertContextCapacity, writePromptDiagnostic } from "./resource-policy.
 import {
 	computeLastContextTokens,
 	createRunMessageQueue,
+	detectImageMimeType,
 	extractToolResultText,
 	formatToolArguments,
 	getImageMimeType,
@@ -1187,17 +1188,19 @@ export function createAgentRunner(
 
 					if (mimeType) {
 						try {
+							const bytes = await readChannelAttachment(
+								workspaceHostDir,
+								channelId,
+								attachmentPathForChannel(fullPath, channelDir, workspacePath, channelId),
+							);
 							imageAttachments.push({
 								type: "image",
-								mimeType,
-								data: (
-									await readChannelAttachment(
-										workspaceHostDir,
-										channelId,
-										attachmentPathForChannel(fullPath, channelDir, workspacePath, channelId),
-									)
-								).toString("base64"),
+								mimeType: detectImageMimeType(bytes) ?? mimeType,
+								data: bytes.toString("base64"),
 							});
+							if (!(agent.state.model ?? modelRouter.current()).input.includes("image")) {
+								nonImagePaths.push(fullPath);
+							}
 						} catch {
 							nonImagePaths.push(fullPath);
 						}
