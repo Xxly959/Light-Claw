@@ -289,7 +289,7 @@ npx tsx packages/lightclaw/src/audit/cli.ts ./lightclaw-data --tool=bash --json
 
 ### 专题文档
 
-- **入门与架构**：[中文使用指南](packages/lightclaw/README.zh-CN.md) · [English Guide](packages/lightclaw/README.md) · [架构说明](packages/lightclaw/docs/architecture.zh-CN.md) · [源码学习路线](packages/lightclaw/docs/learning-path.zh-CN.md) · [后端工程基建](packages/lightclaw/docs/backend-architecture.zh-CN.md) · [MySQL 8 数据库设计与 EXPLAIN](packages/lightclaw/docs/database-schema.zh-CN.md) · [单实例 k6 压测报告](packages/lightclaw/docs/benchmark-loadtest.zh-CN.md)
+- **入门与架构**：[中文使用指南](packages/lightclaw/README.zh-CN.md) · [English Guide](packages/lightclaw/README.md) · [架构说明](packages/lightclaw/docs/architecture.zh-CN.md) · [源码学习路线](packages/lightclaw/docs/learning-path.zh-CN.md) · [后端工程基建](packages/lightclaw/docs/backend-architecture.zh-CN.md) · [MySQL 8 数据库设计与 EXPLAIN](packages/lightclaw/docs/database-schema.zh-CN.md) · [单/多实例 k6 压测报告](packages/lightclaw/docs/benchmark-loadtest.zh-CN.md)
 - **功能与安全边界**：[长期目标与验收](packages/lightclaw/docs/goals.zh-CN.md) · [沙箱配置](packages/lightclaw/docs/sandbox.zh-CN.md) · [企业化安全加固](packages/lightclaw/docs/enterprise-hardening.zh-CN.md) · [核心能力验证边界](packages/lightclaw/docs/core-capabilities-verified.zh-CN.md) · [MCP 客户端集成](packages/lightclaw/docs/mcp.zh-CN.md)
 - **运维与评测**：[部署与备份恢复](packages/lightclaw/docs/deployment.zh-CN.md) · [崩溃恢复语义](packages/lightclaw/docs/recovery.zh-CN.md) · [资源策略](packages/lightclaw/docs/resources.zh-CN.md) · [故障排查](packages/lightclaw/docs/troubleshooting.zh-CN.md) · [长期记忆正式评测报告](eval/report.md)
 
@@ -297,11 +297,11 @@ npx tsx packages/lightclaw/src/audit/cli.ts ./lightclaw-data --tool=bash --json
 
 ## HTTP 后端服务化与 Docker Compose 快速启动（MySQL 8 + SSE）
 
-除飞书 / Slack 长连接接入外，LightClaw 支持 `LIGHTCLAW_TRANSPORT=http` 单端口后端服务模式，提供 REST 会话 CRUD、SSE 流式对话、`Idempotency-Key` 幂等与跨格式重放（409/422）、API Key 多用户隔离、单实例用户级令牌桶限流（`429 + Retry-After`）、TypeBox 参数校验、离线 `/openapi.json` + `/docs` 交互文档、Prometheus HTTP/SSE/连接池 `/metrics` 指标，以及 **MySQL 8 (`mysql2` 连接池) / SQLite WAL** 双驱动持久化。
+除飞书 / Slack 长连接接入外，LightClaw 支持 `LIGHTCLAW_TRANSPORT=http` 单端口后端服务模式，提供 REST 会话 CRUD、SSE 流式对话、`Idempotency-Key` 幂等与跨格式重放（409/422）、API Key 多用户隔离、Redis 分布式会话锁（Lua + `fencing_token`）与全局共享令牌桶限流（`429 + Retry-After`）、TypeBox 参数校验、离线 `/openapi.json` + `/docs` 交互文档、Prometheus HTTP/SSE/连接池 `/metrics` 指标，以及 **MySQL 8 (`mysql2` 连接池) / SQLite WAL** 双驱动持久化。
 
-### 1. 一键启动 `app + mysql:8.4`
+### 1. 一键启动（单实例 / 多实例 Nginx + Redis 拓扑）
 
-> 安全说明：`docker-compose.yml` 中的 `mysql` 仅绑定宿主机 `127.0.0.1:13306`，应用容器通过最小权限专用账号 `lightclaw_app`（仅授予 `lightclaw` 库权限，禁止使用 `root`）连接数据库。`.env.example` 与 Compose 中的默认密码及 `lc_demo_*` Key/Token **仅限本地开发体验使用，公网或生产部署前必须在 `.env` 中全部覆盖为强随机密钥**。
+> 安全说明：`docker-compose.yml` 与 `docker-compose.multi.yml` 中的 `mysql` 与 `redis` 均仅绑定宿主机回环地址（`127.0.0.1:13306` / `127.0.0.1:16379`），应用容器通过最小权限专用账号 `lightclaw_app`（仅授予 `lightclaw` 库权限，禁止使用 `root`）连接数据库。`.env.example` 与 Compose 中的默认密码及 `lc_demo_*` Key/Token **仅限本地开发体验使用，公网或生产部署前必须在 `.env` 中全部覆盖为强随机密钥**。
 
 ```bash
 cp .env.example .env
@@ -309,8 +309,14 @@ cp .env.example .env
 # LIGHTCLAW_HTTP_API_KEYS 与 LIGHTCLAW_OPS_AUTH_TOKEN。
 # 默认开启 LIGHTCLAW_LLM_MODE=mock（复用 @mariozechner/pi-ai faux provider，无需真实模型 Key 即可体验完整流式与持久化链路）；
 # 若需接入真实模型，在 .env 中设 LIGHTCLAW_LLM_MODE=live 并填写 OPENAI_API_KEY / DEEPSEEK_API_KEY。
+
+# 单实例（app + mysql + redis）
 docker compose up -d --build
 docker compose ps
+
+# 多实例水平扩展（nginx:alpine + app-1 + app-2 + mysql:8.4 + redis:7-alpine）
+docker compose -f docker-compose.multi.yml up -d --build
+docker compose -f docker-compose.multi.yml ps
 ```
 
 ### 2. 完整 `curl` 对话流程验证
@@ -359,15 +365,18 @@ curl -s -X DELETE "http://127.0.0.1:8080/api/v1/sessions/${SESSION_ID}" \
   -H "Authorization: Bearer lc_demo_alice_key"
 ```
 
-### 3. 单实例 `grafana/k6` 实测压测摘要（`mock/faux` 模式）
+### 3. 单/多实例 `grafana/k6` 实测压测摘要（`mock/faux` 模式）
 
-在 Docker Desktop（`10 CPUs`、`8.32 GB` 内存，Compose 同网 `grafana/k6 v2.4.0` + `mysql:8.4.13`）下每组预热后运行 3 轮（各 15s）取中位数（完整原始数据与 `faux` 模式局限见 [单实例 k6 压测报告](packages/lightclaw/docs/benchmark-loadtest.zh-CN.md)）：
+在 Docker Desktop（`10 CPUs`、`8.32 GB` 内存，Compose 同网 `grafana/k6 v2.4.0` + `mysql:8.4.13` + `redis:7-alpine` + `nginx:alpine`）下每组预热后运行 3 轮（各 15s）取中位数（完整原始数据与边界见 [单/多实例 k6 压测报告](packages/lightclaw/docs/benchmark-loadtest.zh-CN.md)）：
 
 | 实验组 | 对比变量 | 中位 RPS | P50 / P95 / P99 (ms) | 核心观测 |
 | :--- | :--- | ---: | :--- | :--- |
-| 连接池对比（40 VUs 读写） | `pool = 2 / 10 / 20` | 738.36 / **800.48** / 691.16 | `pool=10`: 51.59 / 98.32 / 112.92 | `pool=10` 吞吐最优且全组 0% 5xx |
-| 令牌桶限流对比（20 VUs） | `rateLimit = false / true` | 8,008.79 / **31,671.96** | `on`: 0.44 / 0.98 / 1.43 | `2xx` 收敛为 329 次，DB 排队从 407,604 降至 43 |
-| 长连接 SSE 并发（TTFT=200ms, 40 tok/s） | `50 / 100 / 150 VUs` | 27.73 / 54.83 / **80.33** | `150 VUs`: 2,062 / 2,159 / 2,293 | 独立基线 150 路 SSE 活跃连接 0% 失败 |
+| 单实例连接池（40 VUs 读写） | `pool = 2 / 10 / 20` | 738.36 / **800.48** / 691.16 | `pool=10`: 51.59 / 98.32 / 112.92 | `pool=10` 吞吐最优且全组 0% 5xx |
+| 单实例令牌桶限流（20 VUs） | `rateLimit = false / true` | 8,008.79 / **31,671.96** | `on`: 0.44 / 0.98 / 1.43 | `2xx` 收敛为 329 次，DB 排队从 407,604 降至 43 |
+| 单实例长连接 SSE（TTFT=200ms） | `50 / 100 / 150 VUs` | 27.73 / 54.83 / **80.33** | `150 VUs`: 2,062 / 2,159 / 2,293 | 独立基线 150 路 SSE 活跃连接 0% 失败 |
+| 多实例扩展（Nginx, 40 VUs） | `1×` vs `2× app` | 721.79 / **834.42** | `2×`: 11.26 / 150.40 / 179.34 | 请求 50/50 均分，连接池排队从 14,558 降至 5,483 |
+| 双实例共享 Redis 限流（20 VUs） | `off` vs `Redis Lua on` | 12,992.10 / **25,095.51** | `on`: 0.59 / 1.19 / 1.70 | 双实例合计 `2xx` 精确收敛 `329`，DB 排队 `0` |
+| 双实例长连接 SSE（Nginx 反代） | `150` / `200 VUs` | 82.93 / **109.68** | `200 VUs`: 1,935 / 2,177 / 2,275 | `200` 路同步长连接流完整透传，0% 失败 |
 
 ---
 

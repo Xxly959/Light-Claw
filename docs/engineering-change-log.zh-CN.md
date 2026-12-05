@@ -4064,3 +4064,31 @@ LightClaw 原有 `packages/lightclaw/Dockerfile` 仅是工具沙箱容器（Alpi
 - 多实例高并发 `grafana/k6` 基准对比（单实例 vs 双实例 Nginx、双实例开启共享限流、双实例 SSE 长连接）将在 Commit 3 完成并落盘报告。
 
 
+# 2026-12-05（十五）：第二阶段子项 3（3/3）— 多实例 Docker `grafana/k6` 压测对照报告
+
+问题与动机：
+为多实例拓扑（`nginx:alpine` + `app-1`/`app-2` + `mysql:8.4` + `redis:7-alpine`）建立可复现、可控单变量的 Docker 内网 `grafana/k6` 实测基线，定量检验跨实例负载均衡、全局共享 Redis Lua 限流收敛性与 Nginx 无缓冲长连接 SSE 承载能力。
+
+核心改动与实测结果（Docker Desktop `CPUs=10`, `MemBytes=8319504384`, `grafana/k6 v2.4.0`, `LIGHTCLAW_AUDIT_MAX_BYTES=536870912`，每组预热 5s 后 3 轮×15s 取中位数，全部 `0` 次 `5xx`/异常）：
+1. **实验 D（Nginx 后 `1× app-1` vs `2× app-1+app-2`，40 VUs 读写，60 会话，`pool=10`、`LOCK_MODE=redis`）**：
+   - `1× app-1` 中位 **`721.79 RPS`**（P50/P95/P99 = `18.84 / 113.76 / 143.74 ms`，连接池排队增量 `14,558`）；
+   - `2× app-1+app-2` 中位 **`834.42 RPS`**（+15.6%，P50 `11.26 ms`、P95/P99 `150.40 / 179.34 ms`，总连接池排队增量降至 `5,483`，两实例 HTTP 请求 `50%/50%` 均分如 `6,323 / 6,322`）。未出现 2 倍翻倍是因为同宿主机 10 核下共用单个 MySQL/Redis/磁盘卷且无粘性会话导致轮询跨实例反复触发 runner 缓存重载。
+2. **实验 E（双实例全局 Redis Lua 限流 `OFF` vs `ON`，20 VUs，`CAPACITY=30, REFILL=20/s`）**：
+   - 关闭：`12,992.10 RPS`（`2xx=221,153`、`429=0`、`poolEnqueuedDelta=35,163`）；
+   - 开启：**`25,095.51 RPS`**（`2xx` 3 轮精确均为 **`329`**、与单实例实验 B 完全一致不随实例倍增，`429=427,375`，`poolEnqueuedDelta=0`，P99 `1.70 ms`）。
+3. **实验 F（双实例 Nginx 代理长连接 SSE，`TTFT=200ms, 40 tok/s`，`pool=10`、`MAX_CONCURRENT_RUNS=200`）**：
+   - `150 VUs`：中位 `82.93 RPS`（P50/P95/P99 = `1,940.49 / 2,144.55 / 2,189.79 ms`），汇总活跃峰值 `150`（`app-1: 86, app-2: 79`），`2xx=1,200`，0% 失败；
+   - `200 VUs`：中位 **`109.68 RPS`**（P50/P95/P99 = `1,934.58 / 2,176.86 / 2,275.00 ms`），汇总活跃峰值 **`200`**（`app-1: 113, app-2: 103`），`2xx=1,600`，0% 失败，流量 `app-1/app-2` 按 `997/997` 均分。
+
+影响文件：
+- 修改：`packages/lightclaw/docs/benchmark-loadtest.zh-CN.md`、`README.md`、`packages/lightclaw/CHANGELOG.md`、`docs/engineering-change-log.zh-CN.md`
+
+验证命令与观测结果：
+1. 压测结束后核验 `docker compose -f docker-compose.multi.yml ps` 与 `docker compose ps` 均无残留容器；
+2. 仓库根目录 `npm run check` 与 `packages/lightclaw` 6 文件 43 用例 Vitest 回归将在提交前最终核验。
+
+实际边界：
+- 所有压测运行于单宿主机 Docker Desktop（10 CPU / 8.32 GB）虚拟网桥与 `LIGHTCLAW_LLM_MODE=mock`，不包含真实公网 RTT 与 GPU 模型延迟；共享 `context.jsonl` 依赖单机 Named Volume。
+
+
+

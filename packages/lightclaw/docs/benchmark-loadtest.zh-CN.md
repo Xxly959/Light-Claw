@@ -1,6 +1,6 @@
-# LightClaw 单实例 k6 压测与性能观测报告
+# LightClaw 单实例与多实例 k6 压测与性能观测报告
 
-本文档记录 LightClaw HTTP/SSE 服务在 **单实例 (`app` + `mysql:8.4`) + `@mariozechner/pi-ai` `mock/faux` 模式** 下的可控压测结果、原始 3 轮观测与中位数、Docker Desktop 资源配额、`grafana/k6` 复现命令，以及 `faux` 模式明确局限。所有数值均来自同机 Compose 网络内实测输出，无估算或外推数据。
+本文档记录 LightClaw HTTP/SSE 服务在 **单实例 (`app` + `mysql:8.4`)** 与 **多实例 (`nginx:alpine` + `app-1`/`app-2` + `mysql:8.4` + `redis:7-alpine`)** + `@mariozechner/pi-ai` `mock/faux` 模式下的可控压测结果、原始 3 轮观测与中位数、Docker Desktop 资源配额、`grafana/k6` 复现命令，以及 `faux` 模式和单机共享卷边界。所有数值均来自同机 Compose 网络内实测输出，无估算或外推数据。
 
 ---
 
@@ -151,8 +151,122 @@ docker run --rm --network light-claw_default \
 
 ---
 
-## 7. `faux` 压测模式的局限说明
+## 7. 多实例复现命令与实验 D–F（Nginx + 2×App + MySQL + Redis）
+
+```bash
+# 1. 拉起 5 服务多实例栈（app-1/app-2 独立 control 卷 + 共享 workspace 卷 + Nginx 反代 + Redis + MySQL）
+LIGHTCLAW_AUDIT_MAX_BYTES=536870912 \
+LIGHTCLAW_MYSQL_POOL_SIZE=10 \
+docker compose -f docker-compose.multi.yml up -d --build
+
+# 2. 通过 Compose 内网的 nginx:8080 执行压测
+docker run --rm --network light-claw_default \
+  -v "$(pwd)/packages/lightclaw/scripts/loadtest-k6.js:/scripts/loadtest-k6.js:ro" \
+  -e BASE_URL=http://nginx:8080 \
+  -e API_KEY=lc_demo_alice_key \
+  -e K6_SCENARIO=messages \
+  -e K6_VUS=40 \
+  -e K6_SESSION_COUNT=60 \
+  -e K6_DURATION=15s \
+  grafana/k6:latest run /scripts/loadtest-k6.js
+```
+
+---
+
+## 8. 实验 D：Nginx 后单实例 vs 双实例水平扩展对照（`40 VUs` 读写）
+
+- **唯一自变量**：Nginx upstream 后端实例数量（`1× app-1` vs `2× app-1 + app-2`）；其余全部一致：经过同一 `nginx:alpine`、共享 `mysql:8.4` 与 `redis:7-alpine`（`LIGHTCLAW_SESSION_LOCK_MODE=redis`）、`LIGHTCLAW_MYSQL_POOL_SIZE=10`、`LIGHTCLAW_MAX_CONCURRENT_RUNS=4`、`LIGHTCLAW_PROVIDER_MAX_CONCURRENCY=8`、`LIGHTCLAW_AUDIT_MAX_BYTES=536870912`、`40 VUs`、`60` 会话、`15s` 混合 `POST + GET /messages`。
+
+### 中位数汇总（3 轮）
+
+| 拓扑规模 | 中位 RPS | P50 (ms) | P95 (ms) | P99 (ms) | 5xx / 失败率 | 连接池排队增量中位数（合计） | 流量分布典型值 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `1× app-1` | **721.79** | 18.84 | 113.76 | 143.74 | 0 / 0.00% | 14,558 | `app-1`: 10,945 |
+| `2× app-1 + app-2` | **834.42** | 11.26 | 150.40 | 179.34 | 0 / 0.00% | 5,483 | `app-1`: 6,323 / `app-2`: 6,322 |
+
+<details>
+<summary>展开实验 D 全部 6 轮原始观测数据</summary>
+
+| 拓扑 | 轮次 | 总请求 | RPS | P50 (ms) | P95 (ms) | P99 (ms) | Max (ms) | 2xx / 5xx | 各实例 HTTP 增量 | 连接池排队增量 |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | ---: |
+| `1× app` | Run 1 | 10,938 | 721.79 | 15.39 | 113.76 | 127.84 | 208.20 | 10,878 / 0 | `app-1`: 10,945 | 14,558 |
+| `1× app` | Run 2 | 11,698 | 770.47 | 18.84 | 110.11 | 143.74 | 217.00 | 11,638 / 0 | `app-1`: 11,707 | 17,606 |
+| `1× app` | Run 3 | 7,212 | 473.68 | 25.11 | 211.73 | 273.36 | 337.10 | 7,152 / 0 | `app-1`: 7,219 | 7,389 |
+| `2× app` | Run 1 | 12,934 | 852.93 | 9.66 | 138.60 | 151.62 | 212.89 | 12,874 / 0 | `app-1`: 6,472 / `app-2`: 6,473 | 5,436 |
+| `2× app` | Run 2 | 12,568 | 830.24 | 11.26 | 157.30 | 179.41 | 235.58 | 12,508 / 0 | `app-1`: 6,292 / `app-2`: 6,290 | 5,483 |
+| `2× app` | Run 3 | 12,634 | 834.42 | 13.88 | 150.40 | 179.34 | 227.56 | 12,574 / 0 | `app-1`: 6,323 / `app-2`: 6,322 | 6,469 |
+
+</details>
+
+**实测观察**：
+1. Nginx upstream 均匀将请求拆分为 `app-1:app-2 ≈ 50%:50%`；连接池总排队增量从单实例中位数 `14,558` 降至双实例合计 `5,483`，中位延时 P50 从 `18.84 ms` 降至 `11.26 ms`，中位吞吐从 `721.79 RPS` 升至 `834.42 RPS`（+15.6%），波动明显更小（Run 1–3 在 `830–853 RPS` 之间）；
+2. 在同宿主机（10 CPU）且未做会话粘性（Sticky Session）下未达到 2 倍线性翻倍的客观原因：一是从 Nginx 到两个后端按请求轮询，导致每次切换实例触发 `fencingToken` 缓存失效并从共享卷重新加载 `context.jsonl`；二是两实例仍竞争同一宿主机的单个 `mysql:8.4`、单个 `redis:7-alpine` 与同一宿主机磁盘 I/O。
+
+---
+
+## 9. 实验 E：双实例全局共享 Redis Lua 限流开关对照（`OFF` vs `ON`）
+
+- **唯一自变量**：`LIGHTCLAW_RATE_LIMIT_ENABLED`（`false` vs `true`），开启时固定 `LIGHTCLAW_RATE_LIMIT_BACKEND=redis`、`CAPACITY=30`、`REFILL_PER_SEC=20`；其余固定：`2× app-1 + app-2`、`nginx`、`20 VUs`、`20` 会话、`15s`。
+
+### 中位数汇总（3 轮）
+
+| 共享 Redis 限流 | 中位总 RPS | P50 (ms) | P95 (ms) | P99 (ms) | 2xx 中位数 | 429 中位数 | 5xx | `poolEnqueuedDelta` 中位数 | `rate_limit_hits` (`allowed` / `rejected`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `false`（关闭） | **12,992.10** | 1.17 | 2.41 | 3.17 | 221,153 | 0 | 0 | 35,163 | 0 / 0 |
+| `true`（开启：Redis Lua `cap=30, 20/s`） | **25,095.51** | 0.59 | 1.19 | 1.70 | **329** | **427,375** | 0 | **0** | 349 / 427,375 |
+
+<details>
+<summary>展开实验 E 全部 6 轮原始观测数据</summary>
+
+| 配置 | 轮次 | 总请求 | RPS | P50 (ms) | P95 (ms) | P99 (ms) | 2xx | 429 | 5xx | 各实例 HTTP 增量 (`app-1` / `app-2`) | 连接池排队增量 |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | ---: |
+| `rateLimit=false` | Run 1 | 250,635 | 14,721.23 | 1.04 | 2.08 | 2.72 | 250,615 | 0 | 0 | 125,324 / 125,324 | 34,048 |
+| `rateLimit=false` | Run 2 | 221,173 | 12,992.10 | 1.17 | 2.41 | 3.17 | 221,153 | 0 | 0 | 110,593 / 110,591 | 35,163 |
+| `rateLimit=false` | Run 3 | 203,121 | 11,931.85 | 1.26 | 2.71 | 3.60 | 203,101 | 0 | 0 | 101,568 / 101,567 | 36,362 |
+| `rateLimit=true` | Run 1 | 431,306 | 25,312.62 | 0.59 | 1.16 | 1.61 | 329 | 430,957 | 0 | 215,661 / 215,656 | 0 |
+| `rateLimit=true` | Run 2 | 423,067 | 24,834.05 | 0.60 | 1.19 | 1.70 | 329 | 422,718 | 0 | 211,541 / 211,540 | 0 |
+| `rateLimit=true` | Run 3 | 427,724 | 25,095.51 | 0.59 | 1.19 | 1.70 | 329 | 427,375 | 0 | 213,868 / 213,867 | 0 |
+
+</details>
+
+**实测观察**：
+1. 尽管请求以约 `50% / 50%` 均分打入两个独立 Node.js 容器（每轮每实例超 21 万次），Redis Lua 全局令牌桶仍将 `alice` 在 15 秒内的 `2xx` 放行总数**连续 3 轮精确收敛在 `329` 次**（与单实例实验 B 完全相同，而非随实例数翻倍为 ~658）；
+2. 全集群 MySQL 连接池排队增量为 **`0`**，P99 响应延时 `1.70 ms`，`5xx = 0`。
+
+---
+
+## 10. 实验 F：双实例 Nginx 代理下长连接 SSE 并发压测（`150 / 200 VUs`）
+
+- **固定配置**：`2× app-1 + app-2` + `nginx:alpine`（`proxy_buffering off`）、`LIGHTCLAW_MYSQL_POOL_SIZE=10`、`LIGHTCLAW_FAUX_TTFT_MS=200`、`LIGHTCLAW_FAUX_TOKENS_PER_SEC=40`、`LIGHTCLAW_MAX_CONCURRENT_RUNS=200`、`LIGHTCLAW_PROVIDER_MAX_CONCURRENCY=200`、`LIGHTCLAW_CHANNEL_CACHE_MAX_ENTRIES=512`，每个 VU 规模前重建干净容器卷，并以独立侧车容器每 `200 ms` 同时采集 `app-1` 与 `app-2` `/metrics` 汇总活跃 SSE 数。
+
+### 中位数汇总（3 轮）
+
+| 并发 VU / 会话数 | 中位 RPS | P50 (ms) | P95 (ms) | P99 (ms) | 汇总峰值 `sse_active_connections`（`app-1` / `app-2`） | 2xx 中位数 | 5xx / 失败率 |
+| :--- | ---: | ---: | ---: | ---: | :--- | ---: | ---: |
+| `150 VUs`（双实例干净基线） | **82.93** | 1,940.49 | 2,144.55 | 2,189.79 | **150**（`86` / `79`） | 1,200 | 0 / 0.00% |
+| `200 VUs`（双实例干净基线） | **109.68** | 1,934.58 | 2,176.86 | 2,275.00 | **200**（`113` / `103`） | 1,600 | 0 / 0.00% |
+
+<details>
+<summary>展开实验 F 全部 6 轮原始观测数据</summary>
+
+| 并发 | 轮次 | 总请求 | RPS | P50 (ms) | P95 (ms) | P99 (ms) | 2xx | 5xx | 汇总峰值 SSE（`app-1` + `app-2`） |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `150 VUs` | Run 1 | 1,350 | 82.93 | 1,955.78 | 2,144.55 | 2,251.67 | 1,200 | 0 | **150**（`88` / `79`） |
+| `150 VUs` | Run 2 | 1,350 | 82.89 | 1,940.49 | 2,176.10 | 2,189.79 | 1,200 | 0 | **150**（`86` / `77`） |
+| `150 VUs` | Run 3 | 1,350 | 83.06 | 1,938.17 | 2,124.41 | 2,167.93 | 1,200 | 0 | **150**（`82` / `81`） |
+| `200 VUs` | Run 1 | 1,800 | 109.69 | 1,943.56 | 2,168.63 | 2,290.30 | 1,600 | 0 | **200**（`111` / `103`） |
+| `200 VUs` | Run 2 | 1,800 | 109.49 | 1,934.58 | 2,176.86 | 2,275.00 | 1,600 | 0 | **200**（`113` / `106`） |
+| `200 VUs` | Run 3 | 1,800 | 109.68 | 1,924.15 | 2,238.42 | 2,267.32 | 1,600 | 0 | **200**（`113` / `103`） |
+
+</details>
+
+**实测观察**：双实例在每个连接池仅配置 `10` 连接下稳态承载 **200 路同步 ~1.9s SSE 长连接**（`1,600` 次 `/messages` 流式请求/15s），全部经 `nginx` 透传完整 `event: start / delta / done` 帧，`0` 错误且分摊均衡（200 VU 下两实例 HTTP 请求增量均为 `993–1001`）。
+
+---
+
+## 11. `faux` 压测模式与多实例局限说明
 
 1. **无真实上游网络与推理抖动**：`LIGHTCLAW_LLM_MODE=mock` 通过进程内定时/速率生成器模拟 TTFT 与流式速率，不包含公网 TLS 握手、云端大模型 API 队列波动、TCP 重传或真 GPU Prefill/Decode 显存抖动；
-2. **同宿主机回环容器网络**：`k6`、`app`、`mysql:8.4` 均运行于同一台 macOS Docker Desktop（`10 CPUs, 7.75 GiB RAM`）的虚拟网卡桥接上，未经过跨机房/跨可用区网络 RTT 与公网负载均衡器；
-3. **结论边界**：上述数据验证的是 **LightClaw 后端 HTTP/SSE 协议栈、MySQL 8 连接池队列背压、`Idempotency-Key` 写入路径与单实例令牌桶限流开销**，不能直接等同于接入真实云端大模型 API 时的端到端生产 QPS。
+2. **同宿主机回环容器网络**：`k6`、`nginx`、`app-1`/`app-2`、`mysql:8.4`、`redis:7-alpine` 均运行于同一台 macOS Docker Desktop（`10 CPUs, 7.75 GiB RAM`）的虚拟网卡桥接上，未经过跨机房/跨可用区网络 RTT；
+3. **共享工作区与进程级上限**：`<workDir>`（`context.jsonl`）仍为单宿主机共享 Docker 卷（跨物理机需改为对象存储或消息存储方案），且 `GlobalRunScheduler` / `ProviderGovernor` 并发上限仍按单实例生效（全集群 `N × limit`）；
+4. **结论边界**：上述数据验证的是 **LightClaw 后端 HTTP/SSE 协议栈、MySQL 8 连接池队列背压、`Idempotency-Key` 写入路径、Nginx 反向代理、Redis 分布式锁与共享 Lua 令牌桶开销**，不能直接等同于接入真实云端大模型 API 时的端到端生产 QPS。
