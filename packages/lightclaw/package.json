@@ -19,6 +19,7 @@
 		"scripts/verify-install.mjs",
 		"scripts/acceptance-plan.mjs",
 		"scripts/bench-backend.mjs",
+		"scripts/loadtest-k6.js",
 		"scripts/simulate-e2e.mjs",
 		"scripts/verify-db-explain.mjs",
 		"scripts/state-backup.py",
@@ -36,6 +37,7 @@
 		"docs/mcp.zh-CN.md",
 		"docs/backend-architecture.zh-CN.md",
 		"docs/database-schema.zh-CN.md",
+		"docs/benchmark-loadtest.zh-CN.md",
 		"migrations"
 	],
 	"scripts": {

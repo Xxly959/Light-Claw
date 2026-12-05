@@ -3962,3 +3962,40 @@ LightClaw 原有 `packages/lightclaw/Dockerfile` 仅是工具沙箱容器（Alpi
 
 实际边界：
 - 本步单测验证了单实例内存令牌桶限流与连接池事件计数；真实 MySQL 8 连接池在并发下的 `active`/`idle`/`enqueue` 与开关限流压测对比将在子项 5 执行；跨实例共享 Redis Lua 限流留待第二批（子项 3）。
+
+
+# 2026-12-05（十二）：第二阶段子项 5（第一批）— 可配置 `faux` 延迟与单实例 Docker `grafana/k6` 压测
+
+问题与动机：
+为了验证单实例 HTTP/SSE、MySQL 8 连接池参数调优、用户级限流以及真实感长连接 SSE 并发承载能力（且不消耗真实云端大模型 Token），需要在 `mock/faux` 模式补充可控首字延迟（TTFT）与流式生成速率，并用同机 Docker Compose 内网 `grafana/k6` 完成可复现单变量对照实测。
+
+核心实现与问题修复：
+1. **可配置 `faux` 延迟与并发多会话供应竞争修复**（`src/config.ts`、`src/runtime.ts`、`src/http/session-service.ts`、`test/http-session-api.test.ts`）：
+   - 新增 `LIGHTCLAW_FAUX_TTFT_MS`（`0..30000 ms`，支持 `AbortSignal` 中断）与 `LIGHTCLAW_FAUX_TOKENS_PER_SEC`（透传至 `@mariozechner/pi-ai` `registerFauxProvider`）；按压测调优需要放宽 `LIGHTCLAW_MAX_CONCURRENT_RUNS`（上限 `512`）、`LIGHTCLAW_MAX_WAITING_RUNS`（上限 `2048`）与 `LIGHTCLAW_PROVIDER_MAX_CONCURRENCY`（上限 `512`），默认值不变。
+   - 修复原 `HttpSessionService` 按 `getPendingResponseCount() === 0` 捕获局部 `input.content` 的多会话并发竞态：改用 `inFlightFauxRuns` 计数 + 无状态 `FauxResponseFactory` 从 `context.messages` 读取最后一条用户消息，防止并发场景下 `"No more faux responses queued"` 或串答。
+2. **Docker `grafana/k6` 压测脚本与 Compose 参数暴露**（`packages/lightclaw/scripts/loadtest-k6.js`、`docker-compose.yml`、`.env.example`、`package.json`）：
+   - 实现 `messages` / `ratelimit` / `sse` 三场景 k6 脚本，按 VU 分片分配独立 `session_id` 避开单会话串行锁，启用 `p(99)` 分位与 `__K6_SUMMARY__` 机器可读输出；`ratelimit` 场景在 `setup()` 末尾等待 `2s` 使令牌桶回到满桶状态。
+   - 在初次压测中发现并定位默认 `LIGHTCLAW_AUDIT_MAX_BYTES=16 MiB` 在高频压测累计写满 `.audit` 目录后按 Fail-Closed 触发 `CriticalAuditError (503)`；已将该变量暴露到 `docker-compose.yml`（默认仍为安全的 `16777216`）。
+3. **单实例 Docker 实测与文档沉淀**（`packages/lightclaw/docs/benchmark-loadtest.zh-CN.md`、`README.md`）：
+   - 在 `mysql:8.4.13` 实库同时验证 `002_idempotency_keys.sql` 两项查询执行计划（`(user_id, idempotency_key)` 走 `const`，`expires_at` 清理走 `range`）。
+
+影响文件：
+- 新增：`packages/lightclaw/scripts/loadtest-k6.js`、`packages/lightclaw/docs/benchmark-loadtest.zh-CN.md`
+- 修改：`docker-compose.yml`、`.env.example`、`README.md`、`packages/lightclaw/package.json`、`packages/lightclaw/src/{config.ts,runtime.ts,http/session-service.ts}`、`packages/lightclaw/test/http-session-api.test.ts`、`packages/lightclaw/CHANGELOG.md`、`docs/engineering-change-log.zh-CN.md`
+
+验证命令与实测结果（Docker Desktop `CPUs=10`, `MemBytes=8319504384`, `grafana/k6 v2.4.0`, `mysql:8.4.13`, 预热后 3 轮×15s 中位数）：
+1. **实验 A（仅改 `LIGHTCLAW_MYSQL_POOL_SIZE` = `2 / 10 / 20`，40 VUs，60 会话，0% 5xx）**：
+   - `pool=2`：`738.36 RPS`（P50/P95/P99 = `57.12 / 100.52 / 110.54 ms`，连接池排队增量 `38,729`）；
+   - `pool=10`：**`800.48 RPS`**（`51.59 / 98.32 / 112.92 ms`，排队增量 `41,995`）；
+   - `pool=20`：`691.16 RPS`（`40.89 / 104.96 / 115.60 ms`，排队增量 `34,379`）。
+2. **实验 B（仅改 `LIGHTCLAW_RATE_LIMIT_ENABLED` = `false / true`，20 VUs，`CAPACITY=30, REFILL=20/s`，0% 5xx）**：
+   - 关闭：`8,008.79 RPS`（`2xx=136,373`、`429=0`、`poolEnqueuedDelta=407,604`）；
+   - 开启：`31,671.96 RPS`（`2xx=329`、`429=538,888`、P99 `1.43 ms`、`poolEnqueuedDelta=43`）。
+3. **实验 C（长连接 SSE 并发，`TTFT=200ms`, `40 tok/s`，`pool=20`）**：
+   - `50 VUs`：`27.73 RPS`，峰值 SSE `50`，0% 失败；
+   - `100 VUs`：`54.83 RPS`，峰值 SSE `100`，0% 失败；
+   - `150 VUs`（独立干净基线）：`80.33 RPS`，P50/P95/P99 = `2062.34 / 2159.08 / 2293.04 ms`，峰值 SSE **`150`**，0% 失败（另记录连续 9 轮未清卷累跑在第 9 轮出现 `status5xx=978`）。
+4. `npm run check` 与定向 Vitest（5 文件 35 用例）全部通过（见提交前最终验证）。
+
+实际边界：
+- 所有压测基于同机 Docker Desktop 虚拟网络与 `LIGHTCLAW_LLM_MODE=mock`，不反映真实公网链路与 GPU 推理延迟，多实例水平扩展与 Redis 分布式锁/限流压测归入第二批（子项 3）。

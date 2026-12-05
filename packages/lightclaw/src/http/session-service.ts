@@ -171,10 +171,46 @@ export function toMessageDto(record: MessageRecord): MessageDto {
 	};
 }
 
+function extractLastUserText(messages: ReadonlyArray<{ role: string; content: unknown }>): string {
+	for (let idx = messages.length - 1; idx >= 0; idx--) {
+		const msg = messages[idx];
+		if (msg.role !== "user") continue;
+		if (typeof msg.content === "string") return msg.content;
+		if (Array.isArray(msg.content)) {
+			return msg.content
+				.map((part) =>
+					part && typeof part === "object" && "text" in part
+						? String((part as { text?: unknown }).text ?? "")
+						: "",
+				)
+				.join("");
+		}
+		return "";
+	}
+	return "";
+}
+
+function sleepWithAbort(ms: number, signal: AbortSignal | undefined): Promise<void> {
+	if (ms <= 0 || signal?.aborted) return Promise.resolve();
+	return new Promise<void>((resolve) => {
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		timer.unref();
+		const onAbort = () => {
+			clearTimeout(timer);
+			resolve();
+		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
 export class HttpSessionService {
 	private readonly sessionQueues = new Map<string, Promise<void>>();
 	private readonly activeAborts = new Map<string, Set<AbortController>>();
 	private lastIdempotencyPurgeAt = 0;
+	private inFlightFauxRuns = 0;
 
 	constructor(private readonly options: HttpSessionServiceOptions) {}
 
@@ -367,17 +403,31 @@ export class HttpSessionService {
 					const onAbortRun = () => runner.abort();
 					abortController.signal.addEventListener("abort", onAbortRun, { once: true });
 
-					try {
-						if (this.options.fauxProvider && this.options.fauxProvider.getPendingResponseCount() === 0) {
-							const promptText = input.content;
-							this.options.fauxProvider.appendResponses([
-								(context) => {
+					const hasFauxProvider = Boolean(this.options.fauxProvider);
+					if (hasFauxProvider) {
+						this.inFlightFauxRuns += 1;
+						const ttftMs = this.options.config.fauxTtftMs ?? 0;
+						while ((this.options.fauxProvider?.getPendingResponseCount() ?? 0) < this.inFlightFauxRuns) {
+							this.options.fauxProvider?.appendResponses([
+								async (context, streamOptions) => {
+									if (ttftMs > 0) {
+										await sleepWithAbort(ttftMs, streamOptions?.signal);
+									}
+									if (streamOptions?.signal?.aborted) {
+										return fauxAssistantMessage("", {
+											stopReason: "aborted",
+											errorMessage: "Request was aborted",
+										});
+									}
 									const turns = context.messages.filter((msg) => msg.role === "user").length;
-									return fauxAssistantMessage(`[faux turn=${turns}] ${promptText}`, { stopReason: "stop" });
+									const userText = extractLastUserText(context.messages);
+									return fauxAssistantMessage(`[faux turn=${turns}] ${userText}`, { stopReason: "stop" });
 								},
 							]);
 						}
+					}
 
+					try {
 						const chatContext: ChatContext = {
 							message: {
 								text: input.content,
@@ -425,6 +475,9 @@ export class HttpSessionService {
 
 						runResult = await runner.run(chatContext, store);
 					} finally {
+						if (hasFauxProvider) {
+							this.inFlightFauxRuns = Math.max(0, this.inFlightFauxRuns - 1);
+						}
 						abortController.signal.removeEventListener("abort", onAbortRun);
 						lease.release();
 					}

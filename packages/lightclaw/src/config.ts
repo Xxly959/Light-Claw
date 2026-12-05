@@ -110,6 +110,8 @@ export interface LightClawConfig {
 	httpRateLimitEnabled?: boolean;
 	httpRateLimitCapacity?: number;
 	httpRateLimitRefillPerSec?: number;
+	fauxTtftMs?: number;
+	fauxTokensPerSecond?: number;
 }
 
 function splitList(value: string | undefined): string[] {
@@ -386,14 +388,14 @@ function loadBase(env: NodeJS.ProcessEnv = process.env): LightClawConfig {
 			return Object.keys(loaded).length > 0 ? loaded : undefined;
 		})(),
 		sqliteEnabled: optionalBoolean(env.LIGHTCLAW_SQLITE_ENABLED, true, "LIGHTCLAW_SQLITE_ENABLED"),
-		maxConcurrentRuns: positiveInteger(env.LIGHTCLAW_MAX_CONCURRENT_RUNS, 4, "LIGHTCLAW_MAX_CONCURRENT_RUNS", 64),
-		maxWaitingRuns: positiveInteger(env.LIGHTCLAW_MAX_WAITING_RUNS, 64, "LIGHTCLAW_MAX_WAITING_RUNS", 512),
+		maxConcurrentRuns: positiveInteger(env.LIGHTCLAW_MAX_CONCURRENT_RUNS, 4, "LIGHTCLAW_MAX_CONCURRENT_RUNS", 512),
+		maxWaitingRuns: positiveInteger(env.LIGHTCLAW_MAX_WAITING_RUNS, 64, "LIGHTCLAW_MAX_WAITING_RUNS", 2048),
 		schedulerWaitMs: positiveInteger(env.LIGHTCLAW_SCHEDULER_WAIT_MS, 60_000, "LIGHTCLAW_SCHEDULER_WAIT_MS", 600_000),
 		providerMaxConcurrency: positiveInteger(
 			env.LIGHTCLAW_PROVIDER_MAX_CONCURRENCY,
 			8,
 			"LIGHTCLAW_PROVIDER_MAX_CONCURRENCY",
-			64,
+			512,
 		),
 		providerRpm: env.LIGHTCLAW_PROVIDER_RPM?.trim()
 			? positiveInteger(env.LIGHTCLAW_PROVIDER_RPM, 60, "LIGHTCLAW_PROVIDER_RPM", 10_000)
@@ -443,6 +445,15 @@ function loadBase(env: NodeJS.ProcessEnv = process.env): LightClawConfig {
 		),
 		httpRateLimitRefillPerSec:
 			positiveNumber(env.LIGHTCLAW_RATE_LIMIT_REFILL_PER_SEC, "LIGHTCLAW_RATE_LIMIT_REFILL_PER_SEC", 0, false) ?? 5,
+		fauxTtftMs: (() => {
+			const val = positiveNumber(env.LIGHTCLAW_FAUX_TTFT_MS, "LIGHTCLAW_FAUX_TTFT_MS", 0, true);
+			if (val === undefined) return 0;
+			if (!Number.isSafeInteger(val) || val > 30_000) {
+				throw new Error("LIGHTCLAW_FAUX_TTFT_MS 必须是 0 到 30000 之间的整数");
+			}
+			return val;
+		})(),
+		fauxTokensPerSecond: positiveNumber(env.LIGHTCLAW_FAUX_TOKENS_PER_SEC, "LIGHTCLAW_FAUX_TOKENS_PER_SEC", 0, false),
 	};
 }
 

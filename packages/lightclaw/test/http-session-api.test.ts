@@ -1059,4 +1059,62 @@ try {
 			code: "OK",
 		});
 	});
+
+	it("多会话并行在可配置 faux TTFT 与速率限流下互不抢占且全部正常完成", async () => {
+		const root = tempRoot();
+		const workDir = join(root, "work");
+		const controlDir = join(root, "control");
+
+		const rt = await createLightClawRuntime({
+			config: loadConfig({
+				LIGHTCLAW_TRANSPORT: "http",
+				LIGHTCLAW_CONTROL_DIR: controlDir,
+				LIGHTCLAW_DB_DRIVER: "sqlite",
+				LIGHTCLAW_LLM_MODE: "mock",
+				LIGHTCLAW_FAUX_TTFT_MS: "30",
+				LIGHTCLAW_FAUX_TOKENS_PER_SEC: "400",
+				LIGHTCLAW_MAX_CONCURRENT_RUNS: "12",
+				LIGHTCLAW_PROVIDER_MAX_CONCURRENCY: "12",
+				LIGHTCLAW_HTTP_HOST: "127.0.0.1",
+				LIGHTCLAW_HTTP_PORT: "0",
+				LIGHTCLAW_HTTP_API_KEYS: `${ALICE_KEY}:alice`,
+			}),
+			workingDir: workDir,
+			sandbox: { type: "host" },
+			createTransport: passiveHttpTransport,
+		});
+		cleanups.push(() => rt.shutdown());
+		const ops = rt.opsServer!;
+
+		const sessionIds: string[] = [];
+		for (let i = 0; i < 6; i++) {
+			const res = await ops.handleRequest({
+				method: "POST",
+				url: "/api/v1/sessions",
+				headers: { authorization: `Bearer ${ALICE_KEY}` },
+				body: JSON.stringify({ title: `parallel-${i}` }),
+			});
+			expect(res.status).toBe(201);
+			sessionIds.push((JSON.parse(res.body) as { data: { id: string } }).data.id);
+		}
+
+		const results = await Promise.all(
+			sessionIds.map((sid, idx) =>
+				ops.handleRequest({
+					method: "POST",
+					url: `/api/v1/sessions/${sid}/messages`,
+					headers: { authorization: `Bearer ${ALICE_KEY}` },
+					body: JSON.stringify({ content: `parallel-msg-${idx}`, stream: false }),
+				}),
+			),
+		);
+		for (let i = 0; i < results.length; i++) {
+			expect(results[i].status).toBe(200);
+			const body = JSON.parse(results[i].body) as {
+				data: { assistant_message: { content: string } };
+			};
+			expect(body.data.assistant_message.content).toContain("faux turn=1");
+			expect(body.data.assistant_message.content).toContain(`parallel-msg-${i}`);
+		}
+	});
 });

@@ -164,6 +164,7 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 						maxTokens: 16_384,
 					},
 				],
+				tokensPerSecond: config.fauxTokensPerSecond,
 				tokenSize: { min: 1, max: 2 },
 			});
 			ownsFauxProvider = true;
