@@ -69,6 +69,47 @@ export interface ReconciledInterruptedSession {
 	requestId?: string;
 }
 
+export interface BeginIdempotencyInput {
+	userId: string;
+	idempotencyKey: string;
+	sessionId: string;
+	requestHash: string;
+	leaseOwner: string;
+	leaseTtlMs: number;
+	recordTtlMs: number;
+	now?: Date;
+}
+
+export type BeginIdempotencyResult =
+	| { outcome: "acquired"; takenOver: boolean }
+	| { outcome: "replay"; httpStatus: number; responseJson: string }
+	| { outcome: "in_progress"; leaseExpiresAt: string }
+	| { outcome: "mismatch" };
+
+export interface RenewIdempotencyLeaseInput {
+	userId: string;
+	idempotencyKey: string;
+	leaseOwner: string;
+	leaseExpiresAt: Date;
+	now?: Date;
+}
+
+export interface CompleteIdempotencyInput {
+	userId: string;
+	idempotencyKey: string;
+	leaseOwner: string;
+	httpStatus: number;
+	responseJson: string;
+	expiresAt: Date;
+	now?: Date;
+}
+
+export interface ReleaseIdempotencyInput {
+	userId: string;
+	idempotencyKey: string;
+	leaseOwner: string;
+}
+
 export interface SessionRepositoryHealth {
 	driver: "sqlite" | "mysql";
 	ok: boolean;
@@ -91,6 +132,11 @@ export interface SessionRepository {
 		options?: { limit?: number; cursor?: string },
 	): Promise<CursorPage<MessageRecord> | undefined>;
 	deleteSessionForUser(sessionId: string, userId: string): Promise<boolean>;
+	beginIdempotency(input: BeginIdempotencyInput): Promise<BeginIdempotencyResult>;
+	renewIdempotencyLease(input: RenewIdempotencyLeaseInput): Promise<boolean>;
+	completeIdempotency(input: CompleteIdempotencyInput): Promise<boolean>;
+	releaseIdempotency(input: ReleaseIdempotencyInput): Promise<boolean>;
+	purgeExpiredIdempotencyKeys(now?: Date): Promise<number>;
 	reconcileInterruptedSessions(): Promise<ReconciledInterruptedSession[]>;
 	healthCheck(): Promise<SessionRepositoryHealth>;
 	close(): Promise<void>;

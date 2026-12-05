@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@mariozechner/pi-ai";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
+import { computeIdempotencyRequestHash } from "../src/http/protocol.js";
 import { httpChannelIdForSession } from "../src/http/session-service.js";
 import { createLightClawRuntime } from "../src/runtime.js";
 import { INTERRUPTED_MESSAGE_CONTENT } from "../src/storage/session-repository.js";
@@ -740,5 +741,322 @@ await rt.sessionService.sendMessage({
 			"user",
 			"assistant",
 		]);
+	});
+
+	it("Idempotency-Key 支持并发防重(409)、JSON/SSE 跨格式重放、体变更 422、4xx 重放、过期接管与失败/断流释放重试", async () => {
+		const root = tempRoot();
+		const workDir = join(root, "work");
+		const controlDir = join(root, "control");
+
+		const faux = registerFauxProvider({ api: "faux-http-idem", provider: "faux-http-idem" });
+		cleanups.push(() => faux.unregister());
+
+		let releaseSlow!: () => void;
+		const slowGate = new Promise<void>((resolve) => {
+			releaseSlow = resolve;
+		});
+		let slowStartedResolve!: () => void;
+		const slowStarted = new Promise<void>((resolve) => {
+			slowStartedResolve = resolve;
+		});
+
+		faux.setResponses([
+			async () => {
+				slowStartedResolve();
+				await slowGate;
+				return fauxAssistantMessage("idempotent reply alpha", { stopReason: "stop" });
+			},
+			() => fauxAssistantMessage("", { stopReason: "error", errorMessage: "faux fatal error" }),
+			() => fauxAssistantMessage("recovered after 503", { stopReason: "stop" }),
+			() => fauxAssistantMessage("taken over after crash", { stopReason: "stop" }),
+		]);
+
+		const rt = await createLightClawRuntime({
+			config: loadConfig({
+				LIGHTCLAW_TRANSPORT: "http",
+				LIGHTCLAW_CONTROL_DIR: controlDir,
+				LIGHTCLAW_DB_DRIVER: "sqlite",
+				LIGHTCLAW_LLM_MODE: "mock",
+				LIGHTCLAW_HTTP_HOST: "127.0.0.1",
+				LIGHTCLAW_HTTP_PORT: "0",
+				LIGHTCLAW_HTTP_API_KEYS: `${ALICE_KEY}:alice,${BOB_KEY}:bob`,
+				LIGHTCLAW_IDEMPOTENCY_LEASE_MS: "200",
+			}),
+			workingDir: workDir,
+			sandbox: { type: "host" },
+			createTransport: passiveHttpTransport,
+			fauxProvider: faux,
+			modelOverride: faux.getModel(),
+		});
+		cleanups.push(() => rt.shutdown());
+		const ops = rt.opsServer!;
+
+		const createRes = await ops.handleRequest({
+			method: "POST",
+			url: "/api/v1/sessions",
+			headers: { authorization: `Bearer ${ALICE_KEY}` },
+			body: JSON.stringify({ title: "Idempotency" }),
+		});
+		const sessionId = (JSON.parse(createRes.body) as { data: { id: string } }).data.id;
+
+		// 0. 越权访问其他用户的 sessionId 必须先返回 404，不能向 idempotency_keys 写入脏记录
+		const bobWrongSession = await ops.handleRequest({
+			method: "POST",
+			url: `/api/v1/sessions/${sessionId}/messages`,
+			headers: { authorization: `Bearer ${BOB_KEY}`, "idempotency-key": "k-owned-check" },
+			body: JSON.stringify({ content: "hijack" }),
+		});
+		expect(bobWrongSession.status).toBe(404);
+
+		// 1. 并发重复提交相同 Idempotency-Key：首个执行，进行中并发提交立即返回 409 CONFLICT
+		const firstPromise = ops.handleRequest({
+			method: "POST",
+			url: `/api/v1/sessions/${sessionId}/messages`,
+			headers: { authorization: `Bearer ${ALICE_KEY}`, "idempotency-key": "k-concurrent" },
+			body: JSON.stringify({ content: "hello once", stream: false }),
+		});
+		await slowStarted;
+		const concurrentDup = await ops.handleRequest({
+			method: "POST",
+			url: `/api/v1/sessions/${sessionId}/messages`,
+			headers: { authorization: `Bearer ${ALICE_KEY}`, "idempotency-key": "k-concurrent" },
+			body: JSON.stringify({ content: "hello once", stream: false }),
+		});
+		expect(concurrentDup.status).toBe(409);
+		expect(JSON.parse(concurrentDup.body).code).toBe("CONFLICT");
+
+		releaseSlow();
+		const firstDone = await firstPromise;
+		expect(firstDone.status).toBe(200);
+		expect(firstDone.headers["X-Idempotency-Replayed"]).toBeUndefined();
+		expect(faux.state.callCount).toBe(1);
+
+		// 2. 重放：JSON -> JSON 与 JSON -> SSE 跨格式重放均不再次调用模型
+		const jsonReplay = await ops.handleRequest({
+			method: "POST",
+			url: `/api/v1/sessions/${sessionId}/messages`,
+			headers: { authorization: `Bearer ${ALICE_KEY}`, "idempotency-key": "k-concurrent" },
+			body: JSON.stringify({ content: "hello once", stream: false }),
+		});
+		expect(jsonReplay.status).toBe(200);
+		expect(jsonReplay.headers["X-Idempotency-Replayed"]).toBe("true");
+		expect(JSON.parse(jsonReplay.body).data.assistant_message.content).toBe("idempotent reply alpha");
+
+		const sseReplay = await ops.handleRequest({
+			method: "POST",
+			url: `/api/v1/sessions/${sessionId}/messages`,
+			headers: { authorization: `Bearer ${ALICE_KEY}`, "idempotency-key": "k-concurrent" },
+			body: JSON.stringify({ content: "hello once", stream: true }),
+		});
+		expect(sseReplay.status).toBe(200);
+		expect(sseReplay.headers["Content-Type"]).toContain("text/event-stream");
+		expect(sseReplay.headers["X-Idempotency-Replayed"]).toBe("true");
+		expect(sseReplay.body).toContain("event: start");
+		expect(sseReplay.body).toContain("idempotent reply alpha");
+		expect(sseReplay.body).toContain("event: done");
+		expect(faux.state.callCount).toBe(1);
+
+		// 3. 同 key 不同请求体返回 422 UNPROCESSABLE_ENTITY
+		const mismatch = await ops.handleRequest({
+			method: "POST",
+			url: `/api/v1/sessions/${sessionId}/messages`,
+			headers: { authorization: `Bearer ${ALICE_KEY}`, "idempotency-key": "k-concurrent" },
+			body: JSON.stringify({ content: "mutated payload", stream: false }),
+		});
+		expect(mismatch.status).toBe(422);
+		expect(JSON.parse(mismatch.body).code).toBe("UNPROCESSABLE_ENTITY");
+
+		// 4. 参数校验类 4xx 保存并原样重放（含 stream: true 也不切 200 SSE）
+		const bad400 = await ops.handleRequest({
+			method: "POST",
+			url: `/api/v1/sessions/${sessionId}/messages`,
+			headers: { authorization: `Bearer ${ALICE_KEY}`, "idempotency-key": "k-bad-400" },
+			body: JSON.stringify({ content: "", stream: true }),
+		});
+		expect(bad400.status).toBe(400);
+		const bad400Replay = await ops.handleRequest({
+			method: "POST",
+			url: `/api/v1/sessions/${sessionId}/messages`,
+			headers: { authorization: `Bearer ${ALICE_KEY}`, "idempotency-key": "k-bad-400" },
+			body: JSON.stringify({ content: "", stream: false }),
+		});
+		expect(bad400Replay.status).toBe(400);
+		expect(bad400Replay.headers["X-Idempotency-Replayed"]).toBe("true");
+		expect(faux.state.callCount).toBe(1);
+
+		// 5. 上游 5xx 释放 key，允许同一个 key 重试成功
+		const err503 = await ops.handleRequest({
+			method: "POST",
+			url: `/api/v1/sessions/${sessionId}/messages`,
+			headers: { authorization: `Bearer ${ALICE_KEY}`, "idempotency-key": "k-retry-503" },
+			body: JSON.stringify({ content: "please succeed on retry" }),
+		});
+		expect(err503.status).toBe(503);
+		expect(faux.state.callCount).toBe(2);
+
+		const retryOk = await ops.handleRequest({
+			method: "POST",
+			url: `/api/v1/sessions/${sessionId}/messages`,
+			headers: { authorization: `Bearer ${ALICE_KEY}`, "idempotency-key": "k-retry-503" },
+			body: JSON.stringify({ content: "please succeed on retry" }),
+		});
+		expect(retryOk.status).toBe(200);
+		expect(JSON.parse(retryOk.body).data.assistant_message.content).toBe("recovered after 503");
+		expect(faux.state.callCount).toBe(3);
+
+		// 6. 模拟崩溃遗留过期 in_progress 租约后被后续请求接管成功
+		const takeOverBody = JSON.stringify({ content: "takeover prompt" });
+		const staleHashRes = await rt.sessionRepository!.beginIdempotency({
+			userId: "alice",
+			idempotencyKey: "k-stale-lease",
+			sessionId,
+			requestHash: computeIdempotencyRequestHash(sessionId, takeOverBody),
+			leaseOwner: "dead-worker",
+			leaseTtlMs: 100,
+			recordTtlMs: 60_000,
+			now: new Date(Date.now() - 10_000),
+		});
+		expect(staleHashRes).toEqual({ outcome: "acquired", takenOver: false });
+
+		const takeover = await ops.handleRequest({
+			method: "POST",
+			url: `/api/v1/sessions/${sessionId}/messages`,
+			headers: { authorization: `Bearer ${ALICE_KEY}`, "idempotency-key": "k-stale-lease" },
+			body: takeOverBody,
+		});
+		expect(takeover.status).toBe(200);
+		expect(JSON.parse(takeover.body).data.assistant_message.content).toBe("taken over after crash");
+		expect(faux.state.callCount).toBe(4);
+	});
+
+	it("真实 TCP SSE 中途断开释放 Idempotency-Key，同一 key 可重新发起并成功完成", () => {
+		const root = tempRoot();
+		const workDir = join(root, "work");
+		const controlDir = join(root, "control");
+
+		const script = `
+import { fauxAssistantMessage, registerFauxProvider } from "@mariozechner/pi-ai";
+import { loadConfig } from "./src/config.ts";
+import { createLightClawRuntime } from "./src/runtime.ts";
+
+const faux = registerFauxProvider({ api: "faux-disconnect", provider: "faux-disconnect" });
+faux.setResponses([
+  async (_ctx, opts) => {
+    await new Promise((resolve) => {
+      const t = setTimeout(resolve, 600);
+      opts?.signal?.addEventListener("abort", () => { clearTimeout(t); resolve(undefined); }, { once: true });
+    });
+    return fauxAssistantMessage("slow response interrupted", { stopReason: opts?.signal?.aborted ? "aborted" : "stop" });
+  },
+  () => fauxAssistantMessage("retry after disconnect succeeded", { stopReason: "stop" }),
+]);
+
+const rt = await createLightClawRuntime({
+  config: loadConfig({
+    LIGHTCLAW_TRANSPORT: "http",
+    LIGHTCLAW_CONTROL_DIR: ${JSON.stringify(controlDir)},
+    LIGHTCLAW_DB_DRIVER: "sqlite",
+    LIGHTCLAW_LLM_MODE: "mock",
+    LIGHTCLAW_HTTP_HOST: "127.0.0.1",
+    LIGHTCLAW_HTTP_PORT: "0",
+    LIGHTCLAW_HTTP_API_KEYS: "lc_abort_key_9999:alice",
+  }),
+  workingDir: ${JSON.stringify(workDir)},
+  sandbox: { type: "host" },
+  fauxProvider: faux,
+  modelOverride: faux.getModel(),
+  createTransport: () => ({
+    kind: "http",
+    connectionStatus: () => "connected",
+    start: async () => {},
+    stop: async () => {},
+    getUser: (id) => ({ id, userName: id, displayName: id }),
+    getChannel: (id) => ({ id, name: id }),
+    getAllUsers: () => [],
+    getAllChannels: () => [],
+    postMessage: async () => "m",
+    updateMessage: async () => {},
+    deleteMessage: async () => {},
+    postInThread: async () => "t",
+    uploadFile: async () => {},
+    logBotResponse: () => {},
+    enqueueEvent: () => false,
+  }),
+});
+await rt.start();
+const addr = rt.opsServer.address;
+const baseUrl = "http://" + addr.host + ":" + addr.port;
+try {
+  const createRes = await fetch(baseUrl + "/api/v1/sessions", {
+    method: "POST",
+    headers: { "Authorization": "Bearer lc_abort_key_9999", "Content-Type": "application/json" },
+    body: JSON.stringify({ title: "disconnect-retry" }),
+  });
+  const sessionId = (await createRes.json()).data.id;
+
+  // 第一次发起 SSE 流并在 100ms（TTFT 完成前）主动断开客户端连接
+  const ac = new AbortController();
+  let abortedStatus = 0;
+  setTimeout(() => ac.abort(), 100);
+  try {
+    const sse1 = await fetch(baseUrl + "/api/v1/sessions/" + sessionId + "/messages", {
+      method: "POST",
+      headers: {
+        "Authorization": "Bearer lc_abort_key_9999",
+        "Content-Type": "application/json",
+        "Idempotency-Key": "k-disconnect-retry",
+      },
+      body: JSON.stringify({ content: "hello disconnect", stream: true }),
+      signal: ac.signal,
+    });
+    abortedStatus = sse1.status;
+    await sse1.text();
+  } catch (err) {
+    // Expected AbortError when client drops stream mid-flight
+  }
+  await new Promise((r) => setTimeout(r, 150));
+
+  // 使用同一个 Idempotency-Key 重新发起（即使切换为非流式 JSON）也应成功而非卡死 409
+  const retryRes = await fetch(baseUrl + "/api/v1/sessions/" + sessionId + "/messages", {
+    method: "POST",
+    headers: {
+      "Authorization": "Bearer lc_abort_key_9999",
+      "Content-Type": "application/json",
+      "Idempotency-Key": "k-disconnect-retry",
+    },
+    body: JSON.stringify({ content: "hello disconnect", stream: false }),
+  });
+  const retryJson = await retryRes.json();
+  console.log("__DISCONNECT_RESULT__:" + JSON.stringify({
+    abortedStatus,
+    retryStatus: retryRes.status,
+    replayedHeader: retryRes.headers.get("x-idempotency-replayed"),
+    code: retryJson.code,
+  }));
+} finally {
+  await rt.shutdown();
+  faux.unregister();
+}
+`;
+		const output = execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+			encoding: "utf8",
+			timeout: 15_000,
+			env: { ...process.env, NODE_OPTIONS: "", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" },
+		});
+		const line = output
+			.trim()
+			.split("\n")
+			.find((entry) => entry.startsWith("__DISCONNECT_RESULT__:"));
+		expect(line).toBeTruthy();
+		const parsed = JSON.parse(line!.slice("__DISCONNECT_RESULT__:".length)) as {
+			retryStatus: number;
+			replayedHeader: string | null;
+			code: string;
+		};
+		expect(parsed).toMatchObject({
+			retryStatus: 200,
+			replayedHeader: null,
+			code: "OK",
+		});
 	});
 });

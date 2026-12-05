@@ -3903,3 +3903,33 @@ LightClaw 原有 `packages/lightclaw/Dockerfile` 仅是工具沙箱容器（Alpi
 3. 硬化的 Compose 实测（`docker compose up -d --build` → `docker compose down -v`）：
    - `docker compose ps`：`mysql` 绑定 `127.0.0.1:13306->3306/tcp`，`app` 与 `mysql` 均为 `healthy`；
    - `SHOW GRANTS FOR CURRENT_USER()` 确认为 `GRANT ALL PRIVILEGES ON lightclaw.* TO lightclaw_app@%`，`SELECT user FROM mysql.user;` 返回 `ERROR 1142 (42000)` 拒绝；`/readyz` 返回 `200`（`db.ok=true`）。
+
+
+# 2026-12-05（十）：第二阶段子项 1 — `Idempotency-Key` 幂等键、租约接管与跨格式重放
+
+问题与动机：
+网络抖动、客户端超时重试或连续双击发送消息会导致同一个用户消息被重复推理与重复计费；需要基于数据库唯一键实现严格幂等，同时避免 `in_progress` 状态在进程崩溃后永久锁死，并兼容 JSON 与 SSE 流式响应。
+
+核心实现：
+1. **数据库迁移与仓库契约**（`migrations/mysql/002_idempotency_keys.sql`、`src/storage/{session-repository,sqlite-store,mysql-store}.ts`）：
+   - 新增 `idempotency_keys` 表与联合唯一索引 `uk_idempotency_user_key (user_id, idempotency_key)`、TTL 清理索引 `idx_idempotency_expires (expires_at)` 与租约索引 `idx_idempotency_status_lease (status, lease_expires_at)`；SQLite 升级至 schema v3。
+   - MySQL `beginIdempotency` 采用“先 `INSERT`、命中 `ER_DUP_ENTRY`（errno 1062）再进事务 `SELECT ... FOR UPDATE`”模式避免高并发下无行间隙锁死锁；SQLite 在 `BEGIN IMMEDIATE` 中原子判定 `acquired` / `replay` / `in_progress` / `mismatch` / `takenOver`。
+   - 为 `in_progress` 增加 `lease_owner` 与 `lease_expires_at`（默认 60s，`LIGHTCLAW_IDEMPOTENCY_LEASE_MS`），允许过期租约被后续请求接管并阻止旧持有者提交；`reconcileInterruptedSessions()` 启动核对同步清理悬空会话关联的 `in_progress` 键与过期键。
+2. **协议与请求指纹**（`src/http/protocol.ts`、`src/config.ts`）：
+   - 新增 `UNPROCESSABLE_ENTITY`（422）错误码、`extractIdempotencyKey` 格式校验与 `computeIdempotencyRequestHash`；计算 SHA-256 指纹时刻意排除顶层 `stream` 字段，使 `stream: false` 与 `stream: true` 可跨格式重放同一幂等结果。
+3. **HTTP / SSE 生命周期与失败语义**（`src/http/session-service.ts`、`src/ops/server.ts`、`src/http/openapi.ts`、`docs/database-schema.zh-CN.md`）：
+   - 严格先执行 API Key 鉴权与 `sessions` 归属校验（401 / 404），再写入幂等记录；
+   - 进行中并发同 key 返回 `409 CONFLICT`，同 key 不同请求体返回 `422 UNPROCESSABLE_ENTITY`，命中已完成记录返回 `X-Idempotency-Replayed: true` 并按当前请求格式（JSON 或 `start -> delta -> done` SSE 帧）重放；
+   - 执行期间后台按 `leaseTtlMs / 3` 自动续约；客户端断流、`aborted` 或上游/系统 `5xx` 释放幂等键允许原 key 重试；参数校验类 `4xx` 持久化响应并重放；周期性节流清理超过 `LIGHTCLAW_IDEMPOTENCY_TTL_MS`（默认 24h）的过期记录。
+
+影响文件：
+- 新增：`packages/lightclaw/migrations/mysql/002_idempotency_keys.sql`
+- 修改：`packages/lightclaw/src/{config.ts,http/protocol.ts,http/openapi.ts,http/session-service.ts,ops/server.ts,storage/session-repository.ts,storage/sqlite-store.ts,storage/mysql-store.ts}`、`packages/lightclaw/docs/database-schema.zh-CN.md`、`packages/lightclaw/test/{sqlite-store.test.ts,http-protocol-auth.test.ts,session-storage.test.ts,http-session-api.test.ts}`、`packages/lightclaw/CHANGELOG.md`、`docs/engineering-change-log.zh-CN.md`
+
+验证命令与观测结果：
+1. `npm run check`（仓库根目录）：退出码 `0`（Biome 检查 793 个文件 0 错误/0 警告、`tsgo --noEmit`、`check:browser-smoke`、`packages/web-ui` 检查全部通过）。
+2. `cd packages/lightclaw && TMPDIR=/private/tmp npx tsx ../../node_modules/vitest/dist/cli.js --run test/sqlite-store.test.ts test/session-storage.test.ts test/http-protocol-auth.test.ts test/http-session-api.test.ts test/ops-server.test.ts`：退出码 `0`，`Test Files 5 passed (5)`、`Tests 31 passed (31)`。
+   - 新增覆盖：`extractIdempotencyKey` / `computeIdempotencyRequestHash`（`stream` 无关）、SQLite 与 MySQL Mock (`ER_DUP_ENTRY` + `FOR UPDATE`) 幂等状态机/租约接管/TTL 清理/崩溃核对、真实 HTTP API 并发提交 `409`、JSON/SSE 跨格式重放、体变更 `422`、校验 `400` 缓存重放、越权 `404` 先行拦截、上游 `503` 释放重试、过期租约接管与真实 TCP SSE 断流释放重试。
+
+实际边界：
+- 本次测试中 SQL 实库运行于 SQLite v3，MySQL 8 通过 mock pool 覆盖 `ER_DUP_ENTRY` 与 `FOR UPDATE` 分支及迁移文件校验；真实 `mysql:8.4` 容器端到端建表与 `002_idempotency_keys.sql` 运行将在子项 5 联调 Docker Compose 时一并实测。

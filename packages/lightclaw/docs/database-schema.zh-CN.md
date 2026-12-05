@@ -62,6 +62,21 @@ erDiagram
         VARCHAR stop_reason
         DATETIME created_at
     }
+    idempotency_keys {
+        BIGINT id PK
+        VARCHAR user_id
+        VARCHAR idempotency_key
+        CHAR session_id
+        CHAR request_hash
+        ENUM status "in_progress | completed"
+        VARCHAR lease_owner
+        SMALLINT http_status
+        MEDIUMTEXT response_json
+        DATETIME lease_expires_at
+        DATETIME expires_at
+        DATETIME created_at
+        DATETIME updated_at
+    }
 ```
 
 ### 字段、主键与索引选型说明
@@ -74,7 +89,11 @@ erDiagram
 3. **唯一联合索引 `uk_messages_session_seq (session_id, seq)`**：
    - 同时承担两项职责：**物理防并发序号冲突** + **按 `session_id` 与游标 `seq > ?` 升序范围扫描历史**；
    - **未在 `messages` 增建 `(user_id, session_id, seq)` 冗余索引**：HTTP API 读写前均已通过 `sessions` 主键校验 `id = ? AND user_id = ?` 确认归属，随后直接以 `session_id = ?` 查询 `messages` 即可精准走 `uk_messages_session_seq`，省去一条高频写入二级索引的维护成本。
-4. **控制面辅助表（SQLite WAL）**：
+4. **`idempotency_keys` 唯一键与租约索引（[002_idempotency_keys.sql](../migrations/mysql/002_idempotency_keys.sql)）**：
+   - `uk_idempotency_user_key (user_id, idempotency_key)` 保证同一用户下同一个 `Idempotency-Key` 全局唯一且不同用户间互不干扰；
+   - `idx_idempotency_expires (expires_at)` 用于 TTL 过期记录批量清理，避免幂等表无限膨胀；
+   - `idx_idempotency_status_lease (status, lease_expires_at)` 用于崩溃启动核对及超时 `in_progress` 租约回收。
+5. **控制面辅助表（SQLite WAL）**：
    - 本地制御面另保存 `tool_audit_events`、`run_events`、`inbox_ledger`、`channel_leases`、`archive_files`、`archive_chunks` / `archive_chunks_fts`（详见 [backend-architecture.zh-CN.md](./backend-architecture.zh-CN.md)）。
 
 ---
@@ -194,3 +213,23 @@ TMPDIR=/private/tmp npx tsx packages/lightclaw/scripts/verify-db-explain.mjs --d
 - `docker-compose.yml` 中的 `mysql` 仅绑定宿主机回环地址 `127.0.0.1:13306`，避免数据库端口暴露到非本地网卡；
 - 应用容器使用专用低权限账号 `lightclaw_app`（仅授予 `lightclaw` 业务库权限），禁止使用 `root`；
 - `.env.example` 与 `docker-compose.yml` 中的默认密码和 `lc_demo_*` Key 仅供本地开发验证，公网部署前必须全部替换。
+
+---
+
+## 7. `Idempotency-Key` 幂等语义、租约接管与失败处理策略
+
+`POST /api/v1/sessions/:id/messages` 支持可选请求头 `Idempotency-Key`（1-128 位 `[A-Za-z0-9._:-]`）：
+
+1. **执行顺序（先鉴权后占坑）**：先完成 API Key 鉴权与 `sessions` 归属校验（`401` / `404`），确认会话存在且属于当前用户后再插入/查询 `idempotency_keys`，避免恶意或错误 `session_id` 污染幂等表。
+2. **指纹不含 `stream` 且跨格式重放**：`request_hash = SHA-256({ session_id, body_without_stream })`。若第一次以 `stream: false` 执行、重放时传 `stream: true`（或反之），命中重放时直接按**本次请求的格式**返回（SSE 输出 `start -> delta -> done`，JSON 返回统一信封）并附带 `X-Idempotency-Replayed: true`，不重复调用模型、不重复落库或计费。
+3. **冲突与参数不匹配**：
+   - 同用户同 `Idempotency-Key` 但 `request_hash` 不同（`content` 或 `session_id` 变化）：返回 **`422 UNPROCESSABLE_ENTITY`**；
+   - 相同 `request_hash` 的前序请求仍在执行中且 `lease_expires_at > now`：返回 **`409 CONFLICT`**。
+4. **租约保活、过期接管与崩溃核对**：
+   - 执行期间后台按 `leaseTtlMs / 3` 自动续约 `lease_expires_at`（默认租约 `60s`，通过 `LIGHTCLAW_IDEMPOTENCY_LEASE_MS` 配置）；
+   - 若前序进程崩溃或长期卡死导致 `lease_expires_at <= now`，后续同 key 同请求体请求在事务锁内原子接管租约（`takenOver: true`）并推进执行，旧持有者因 `lease_owner` 不匹配无法覆盖完成结果；
+   - 进程重启启动核对 `reconcileInterruptedSessions()` 在补偿悬空 `user` 消息的同时清理关联的 `in_progress` 幂等记录以及过期租约/过期 TTL 记录。
+5. **失败语义明确区分（可重试 vs 缓存重放）**：
+   - **释放 key 允许原 key 重试**：客户端主动断开连接、请求 `aborted`（`409`）、或上游模型/系统 `5xx`（`503 UPSTREAM_UNAVAILABLE` / `500 INTERNAL_ERROR`）；
+   - **持久化结果并原样重放**：参数校验类客户端错误（`400 INVALID_ARGUMENT`，例如空 `content`），重放时直接返回已存的 `400` 响应与 `X-Idempotency-Replayed: true`，不重新进入模型流程。
+6. **TTL 与清理**：已完成记录按 `LIGHTCLAW_IDEMPOTENCY_TTL_MS`（默认 24 小时）写入 `expires_at`，支持在 `beginIdempotency` 期间自动覆写已过期 key，并周期性通过 `idx_idempotency_expires` 清理过期历史行。

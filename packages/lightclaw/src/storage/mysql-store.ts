@@ -5,6 +5,9 @@ import { fileURLToPath } from "node:url";
 import { createPool, type PoolOptions } from "mysql2/promise";
 import {
 	type AppendMessageInput,
+	type BeginIdempotencyInput,
+	type BeginIdempotencyResult,
+	type CompleteIdempotencyInput,
 	type CreateSessionInput,
 	type CursorPage,
 	decodeMessageCursor,
@@ -16,6 +19,8 @@ import {
 	type MessageRole,
 	normalizePageLimit,
 	type ReconciledInterruptedSession,
+	type ReleaseIdempotencyInput,
+	type RenewIdempotencyLeaseInput,
 	type SessionRecord,
 	type SessionRepository,
 	type SessionRepositoryHealth,
@@ -151,6 +156,12 @@ function asHeader(result: unknown): { insertId?: number; affectedRows?: number }
 		};
 	}
 	return {};
+}
+
+function isMysqlDuplicateKeyError(error: unknown): boolean {
+	if (!error || typeof error !== "object") return false;
+	const rec = error as { code?: unknown; errno?: unknown };
+	return rec.code === "ER_DUP_ENTRY" || rec.errno === 1062;
 }
 
 export function buildMysqlPoolOptions(config: MysqlStoreConfig): PoolOptions {
@@ -508,8 +519,168 @@ export class MysqlSessionRepository implements SessionRepository {
 		return (asHeader(resRaw).affectedRows ?? 0) > 0;
 	}
 
+	async beginIdempotency(input: BeginIdempotencyInput): Promise<BeginIdempotencyResult> {
+		this.assertOpen();
+		const now = input.now ?? new Date();
+		const nowMs = now.getTime();
+		const leaseExpiresAt = new Date(nowMs + Math.max(100, input.leaseTtlMs));
+		const expiresAt = new Date(nowMs + Math.max(100, input.recordTtlMs));
+
+		for (let attempt = 0; attempt < 2; attempt++) {
+			try {
+				await this.pool.execute(
+					`INSERT INTO idempotency_keys (
+						user_id, idempotency_key, session_id, request_hash, status,
+						lease_owner, http_status, response_json,
+						lease_expires_at, expires_at, created_at, updated_at
+					) VALUES (?, ?, ?, ?, 'in_progress', ?, NULL, NULL, ?, ?, ?, ?)`,
+					[
+						input.userId,
+						input.idempotencyKey,
+						input.sessionId,
+						input.requestHash,
+						input.leaseOwner,
+						leaseExpiresAt,
+						expiresAt,
+						now,
+						now,
+					],
+				);
+				return { outcome: "acquired", takenOver: false };
+			} catch (error) {
+				if (!isMysqlDuplicateKeyError(error)) throw error;
+			}
+
+			const conn = await this.pool.getConnection();
+			try {
+				await conn.beginTransaction();
+				const [rowsRaw] = await conn.execute(
+					`SELECT id, request_hash, status, http_status, response_json, lease_expires_at, expires_at
+					FROM idempotency_keys
+					WHERE user_id = ? AND idempotency_key = ?
+					FOR UPDATE`,
+					[input.userId, input.idempotencyKey],
+				);
+				const rows = asRows(rowsRaw);
+				if (rows.length === 0) {
+					await conn.rollback();
+					continue;
+				}
+				const existing = rows[0];
+				const existingId = asNumber(existing.id);
+				const existingExpiresMs = Date.parse(toIsoTimestamp(existing.expires_at));
+				if (Number.isFinite(existingExpiresMs) && existingExpiresMs <= nowMs) {
+					await conn.execute(
+						`UPDATE idempotency_keys
+						SET session_id = ?, request_hash = ?, status = 'in_progress', lease_owner = ?,
+							http_status = NULL, response_json = NULL,
+							lease_expires_at = ?, expires_at = ?, created_at = ?, updated_at = ?
+						WHERE id = ?`,
+						[
+							input.sessionId,
+							input.requestHash,
+							input.leaseOwner,
+							leaseExpiresAt,
+							expiresAt,
+							now,
+							now,
+							existingId,
+						],
+					);
+					await conn.commit();
+					return { outcome: "acquired", takenOver: false };
+				}
+
+				if (asString(existing.request_hash) !== input.requestHash) {
+					await conn.commit();
+					return { outcome: "mismatch" };
+				}
+
+				const status = asString(existing.status);
+				if (status === "completed") {
+					const httpStatus = asNumber(existing.http_status) || 200;
+					const responseJson = asString(existing.response_json);
+					await conn.commit();
+					return { outcome: "replay", httpStatus, responseJson };
+				}
+
+				const leaseIso = toIsoTimestamp(existing.lease_expires_at);
+				const existingLeaseMs = Date.parse(leaseIso);
+				if (Number.isFinite(existingLeaseMs) && existingLeaseMs > nowMs) {
+					await conn.commit();
+					return { outcome: "in_progress", leaseExpiresAt: leaseIso };
+				}
+
+				await conn.execute(
+					`UPDATE idempotency_keys
+					SET session_id = ?, lease_owner = ?, lease_expires_at = ?, expires_at = ?, updated_at = ?
+					WHERE id = ?`,
+					[input.sessionId, input.leaseOwner, leaseExpiresAt, expiresAt, now, existingId],
+				);
+				await conn.commit();
+				return { outcome: "acquired", takenOver: true };
+			} catch (error) {
+				try {
+					await conn.rollback();
+				} catch {}
+				throw error;
+			} finally {
+				conn.release();
+			}
+		}
+
+		throw new Error("幂等键并发竞争重试超出上限");
+	}
+
+	async renewIdempotencyLease(input: RenewIdempotencyLeaseInput): Promise<boolean> {
+		this.assertOpen();
+		const [resRaw] = await this.pool.execute(
+			`UPDATE idempotency_keys
+			SET lease_expires_at = ?, updated_at = ?
+			WHERE user_id = ? AND idempotency_key = ? AND status = 'in_progress' AND lease_owner = ?`,
+			[input.leaseExpiresAt, input.now ?? new Date(), input.userId, input.idempotencyKey, input.leaseOwner],
+		);
+		return (asHeader(resRaw).affectedRows ?? 0) === 1;
+	}
+
+	async completeIdempotency(input: CompleteIdempotencyInput): Promise<boolean> {
+		this.assertOpen();
+		const [resRaw] = await this.pool.execute(
+			`UPDATE idempotency_keys
+			SET status = 'completed', http_status = ?, response_json = ?, expires_at = ?, updated_at = ?
+			WHERE user_id = ? AND idempotency_key = ? AND status = 'in_progress' AND lease_owner = ?`,
+			[
+				input.httpStatus,
+				input.responseJson,
+				input.expiresAt,
+				input.now ?? new Date(),
+				input.userId,
+				input.idempotencyKey,
+				input.leaseOwner,
+			],
+		);
+		return (asHeader(resRaw).affectedRows ?? 0) === 1;
+	}
+
+	async releaseIdempotency(input: ReleaseIdempotencyInput): Promise<boolean> {
+		this.assertOpen();
+		const [resRaw] = await this.pool.execute(
+			`DELETE FROM idempotency_keys
+			WHERE user_id = ? AND idempotency_key = ? AND status = 'in_progress' AND lease_owner = ?`,
+			[input.userId, input.idempotencyKey, input.leaseOwner],
+		);
+		return (asHeader(resRaw).affectedRows ?? 0) === 1;
+	}
+
+	async purgeExpiredIdempotencyKeys(now: Date = new Date()): Promise<number> {
+		this.assertOpen();
+		const [resRaw] = await this.pool.execute("DELETE FROM idempotency_keys WHERE expires_at <= ?", [now]);
+		return asHeader(resRaw).affectedRows ?? 0;
+	}
+
 	async reconcileInterruptedSessions(): Promise<ReconciledInterruptedSession[]> {
 		this.assertOpen();
+		const reconcileNow = new Date();
 		const [candidatesRaw] = await this.pool.query(
 			`SELECT s.id AS session_id, s.user_id
 			FROM sessions s
@@ -572,6 +743,9 @@ export class MysqlSessionRepository implements SessionRepository {
 					sessionId,
 					userId,
 				]);
+				await conn.execute("DELETE FROM idempotency_keys WHERE session_id = ? AND status = 'in_progress'", [
+					sessionId,
+				]);
 				await conn.commit();
 				reconciled.push({
 					sessionId,
@@ -591,6 +765,11 @@ export class MysqlSessionRepository implements SessionRepository {
 				conn.release();
 			}
 		}
+
+		await this.pool.execute("DELETE FROM idempotency_keys WHERE expires_at <= ?", [reconcileNow]);
+		await this.pool.execute("DELETE FROM idempotency_keys WHERE status = 'in_progress' AND lease_expires_at <= ?", [
+			reconcileNow,
+		]);
 
 		return reconciled;
 	}
@@ -634,7 +813,7 @@ export class MysqlSessionRepository implements SessionRepository {
 
 	async analyzeTables(): Promise<void> {
 		this.assertOpen();
-		await this.pool.query("ANALYZE TABLE sessions, messages");
+		await this.pool.query("ANALYZE TABLE sessions, messages, idempotency_keys");
 	}
 
 	async close(): Promise<void> {

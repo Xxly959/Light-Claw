@@ -1,11 +1,14 @@
-import { timingSafeEqual } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AuditRecord } from "../audit/query.js";
 import type { AuthenticatedHttpActor, HttpApiKeyAuthenticator } from "../http/auth.js";
 import {
+	type ApiEnvelope,
+	computeIdempotencyRequestHash,
 	DEFAULT_MAX_JSON_BODY_BYTES,
 	envelopeError,
 	envelopeSuccess,
+	extractIdempotencyKey,
 	HttpApiError,
 	parseJsonBody,
 	resolveRequestId,
@@ -18,7 +21,7 @@ import {
 	validateSchema,
 	validateSessionIdParam,
 } from "../http/schemas.js";
-import type { HttpSessionService } from "../http/session-service.js";
+import type { HttpSessionService, SendSessionMessageResult, SessionStreamEvent } from "../http/session-service.js";
 import type { McpServerSnapshot } from "../mcp/types.js";
 import { InvalidCursorError } from "../storage/session-repository.js";
 import type { SqliteAuditQuery, SqliteAuditSummary } from "../storage/sqlite-store.js";
@@ -99,6 +102,66 @@ function acceptsEventStream(headers: Record<string, string | string[] | undefine
 	return accept.toLowerCase().includes("text/event-stream");
 }
 
+function resolveWantsStream(
+	headers: Record<string, string | string[] | undefined>,
+	rawBody: string | undefined,
+): boolean {
+	let wantsStream = acceptsEventStream(headers);
+	if (rawBody?.trim()) {
+		try {
+			const parsed: unknown = JSON.parse(rawBody);
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+				const streamField = (parsed as Record<string, unknown>).stream;
+				if (typeof streamField === "boolean") {
+					wantsStream = streamField;
+				}
+			}
+		} catch {
+			// Invalid JSON is validated separately so it returns a structured 400 JSON error.
+		}
+	}
+	return wantsStream;
+}
+
+function formatSseFrame(frame: SessionStreamEvent): string {
+	return `event: ${frame.event}\ndata: ${JSON.stringify(frame.data)}\n\n`;
+}
+
+function buildSseReplayFrames(responseJson: string, fallbackRequestId: string): SessionStreamEvent[] {
+	const envelope = JSON.parse(responseJson) as ApiEnvelope<SendSessionMessageResult>;
+	const data = envelope.data;
+	if (!data) {
+		throw new HttpApiError(500, "INTERNAL_ERROR", "幂等重放记录缺少响应体数据");
+	}
+	const frames: SessionStreamEvent[] = [
+		{
+			event: "start",
+			data: {
+				request_id: envelope.request_id || fallbackRequestId,
+				session_id: data.session_id,
+				user_message: data.user_message,
+			},
+		},
+	];
+	if (data.assistant_message.content.length > 0) {
+		frames.push({
+			event: "delta",
+			data: { text: data.assistant_message.content },
+		});
+	}
+	frames.push({
+		event: "done",
+		data,
+	});
+	return frames;
+}
+
+interface PostMessagesExecution {
+	idempotencyOutcome?: "miss" | "replay" | "conflict" | "mismatch";
+	streamed: boolean;
+	response?: OpsHttpResponse;
+}
+
 async function readIncomingBody(req: IncomingMessage, maxBytes: number): Promise<string> {
 	const chunks: Buffer[] = [];
 	let totalBytes = 0;
@@ -177,6 +240,279 @@ export class OpsHttpServer {
 		return actor;
 	}
 
+	private async executePostMessages(options: {
+		headers: Record<string, string | string[] | undefined>;
+		rawBody: string | undefined;
+		sessionId: string;
+		requestId: string;
+		signal?: AbortSignal;
+		streamWriter?: {
+			begin: (extraHeaders?: Record<string, string>) => void;
+			writeFrame: (frame: SessionStreamEvent) => void;
+		};
+	}): Promise<PostMessagesExecution> {
+		const mount = this.options.sessionApi;
+		if (!mount) {
+			return {
+				streamed: false,
+				response: envelopeError(404, "SESSION_NOT_FOUND", options.requestId, "Session API 未启用"),
+			};
+		}
+
+		try {
+			const actor = this.authenticateSessionActor(options.headers);
+			const sessionId = validateSessionIdParam(options.sessionId);
+			const maxBytes = mount.maxBodyBytes ?? DEFAULT_MAX_JSON_BODY_BYTES;
+			const rawText = options.rawBody ?? "";
+			if (Buffer.byteLength(rawText, "utf8") > maxBytes) {
+				throw new HttpApiError(413, "PAYLOAD_TOO_LARGE", `请求体超过 ${maxBytes} 字节限制`);
+			}
+			const idempotencyKey = extractIdempotencyKey(options.headers);
+			// 先校验会话归属再写入幂等表，防止未授权/不存在会话写入幂等键或返回 200 stream。
+			await mount.service.getSession(actor.userId, sessionId);
+
+			const wantsStream = resolveWantsStream(options.headers, options.rawBody);
+			let validatedBody: { content: string; stream?: boolean } | undefined;
+			let leaseOwner: string | undefined;
+			let idempotencySettled = false;
+			let idempotencyOutcome: PostMessagesExecution["idempotencyOutcome"];
+			let renewTimer: NodeJS.Timeout | undefined;
+
+			if (idempotencyKey) {
+				const requestHash = computeIdempotencyRequestHash(sessionId, options.rawBody);
+				leaseOwner = randomUUID();
+				const leaseTtlMs = mount.service.idempotencyLeaseMs;
+				const recordTtlMs = mount.service.idempotencyTtlMs;
+				const idem = await mount.service.beginIdempotency({
+					userId: actor.userId,
+					idempotencyKey,
+					sessionId,
+					requestHash,
+					leaseOwner,
+					leaseTtlMs,
+					recordTtlMs,
+				});
+
+				if (idem.outcome === "mismatch") {
+					return {
+						idempotencyOutcome: "mismatch",
+						streamed: false,
+						response: envelopeError(
+							422,
+							"UNPROCESSABLE_ENTITY",
+							options.requestId,
+							"Idempotency-Key 已绑定不同请求内容",
+						),
+					};
+				}
+
+				if (idem.outcome === "in_progress") {
+					return {
+						idempotencyOutcome: "conflict",
+						streamed: false,
+						response: envelopeError(409, "CONFLICT", options.requestId, "相同 Idempotency-Key 的请求正在执行中", {
+							lease_expires_at: idem.leaseExpiresAt,
+						}),
+					};
+				}
+
+				if (idem.outcome === "replay") {
+					if (idem.httpStatus === 200 && wantsStream) {
+						const frames = buildSseReplayFrames(idem.responseJson, options.requestId);
+						if (options.streamWriter) {
+							options.streamWriter.begin({ "X-Idempotency-Replayed": "true" });
+							for (const frame of frames) {
+								options.streamWriter.writeFrame(frame);
+							}
+							return { idempotencyOutcome: "replay", streamed: true };
+						}
+						return {
+							idempotencyOutcome: "replay",
+							streamed: true,
+							response: {
+								status: 200,
+								headers: {
+									"Content-Type": "text/event-stream; charset=utf-8",
+									"Cache-Control": "no-cache, no-transform",
+									"X-Request-Id": options.requestId,
+									"X-Idempotency-Replayed": "true",
+								},
+								body: frames.map(formatSseFrame).join(""),
+							},
+						};
+					}
+					return {
+						idempotencyOutcome: "replay",
+						streamed: false,
+						response: {
+							status: idem.httpStatus,
+							headers: {
+								"Content-Type": "application/json; charset=utf-8",
+								"Cache-Control": "no-store",
+								"X-Request-Id": options.requestId,
+								"X-Idempotency-Replayed": "true",
+							},
+							body: idem.responseJson,
+						},
+					};
+				}
+
+				idempotencyOutcome = "miss";
+				try {
+					const parsed = parseJsonBody(options.rawBody, maxBytes);
+					validatedBody = validateSchema(SendMessageBodySchema, parsed);
+				} catch (error) {
+					if (error instanceof HttpApiError && error.status >= 400 && error.status < 500) {
+						const errRes = toErrorResponse(error, options.requestId);
+						await mount.service.completeIdempotency({
+							userId: actor.userId,
+							idempotencyKey,
+							leaseOwner,
+							httpStatus: errRes.status,
+							responseJson: errRes.body,
+							expiresAt: new Date(Date.now() + recordTtlMs),
+						});
+						idempotencySettled = true;
+						return { idempotencyOutcome, streamed: false, response: errRes };
+					}
+					await mount.service
+						.releaseIdempotency({ userId: actor.userId, idempotencyKey, leaseOwner })
+						.catch(() => {});
+					idempotencySettled = true;
+					throw error;
+				}
+
+				const renewIntervalMs = Math.max(250, Math.floor(leaseTtlMs / 3));
+				renewTimer = setInterval(() => {
+					if (idempotencySettled || !leaseOwner) return;
+					void mount.service
+						.renewIdempotencyLease({
+							userId: actor.userId,
+							idempotencyKey,
+							leaseOwner,
+							leaseExpiresAt: new Date(Date.now() + leaseTtlMs),
+						})
+						.catch(() => {});
+				}, renewIntervalMs);
+				renewTimer.unref();
+			} else {
+				const parsed = parseJsonBody(options.rawBody, maxBytes);
+				validatedBody = validateSchema(SendMessageBodySchema, parsed);
+			}
+
+			let streamStarted = false;
+			const bufferedFrames: SessionStreamEvent[] = [];
+			if (wantsStream && options.streamWriter) {
+				options.streamWriter.begin();
+				streamStarted = true;
+			}
+
+			try {
+				const result = await mount.service.sendMessage({
+					userId: actor.userId,
+					sessionId,
+					content: validatedBody.content,
+					requestId: options.requestId,
+					signal: options.signal,
+					onEvent: wantsStream
+						? (frame) => {
+								if (options.streamWriter) {
+									options.streamWriter.writeFrame(frame);
+								} else {
+									bufferedFrames.push(frame);
+								}
+							}
+						: undefined,
+					onBeforeDone: async (donePayload) => {
+						if (idempotencyKey && leaseOwner) {
+							const canonical = envelopeSuccess(200, options.requestId, donePayload);
+							await mount.service.completeIdempotency({
+								userId: actor.userId,
+								idempotencyKey,
+								leaseOwner,
+								httpStatus: 200,
+								responseJson: canonical.body,
+								expiresAt: new Date(Date.now() + mount.service.idempotencyTtlMs),
+							});
+							idempotencySettled = true;
+						}
+					},
+				});
+
+				if (wantsStream && options.streamWriter) {
+					return { idempotencyOutcome, streamed: true };
+				}
+				if (wantsStream) {
+					return {
+						idempotencyOutcome,
+						streamed: true,
+						response: {
+							status: 200,
+							headers: {
+								"Content-Type": "text/event-stream; charset=utf-8",
+								"Cache-Control": "no-cache, no-transform",
+								"X-Request-Id": options.requestId,
+							},
+							body: bufferedFrames.map(formatSseFrame).join(""),
+						},
+					};
+				}
+				return {
+					idempotencyOutcome,
+					streamed: false,
+					response: envelopeSuccess(200, options.requestId, result),
+				};
+			} catch (error) {
+				if (idempotencyKey && leaseOwner && !idempotencySettled) {
+					const shouldRelease =
+						Boolean(options.signal?.aborted) ||
+						!(error instanceof HttpApiError) ||
+						error.status === 404 ||
+						error.status === 409 ||
+						error.status >= 500;
+					if (shouldRelease) {
+						await mount.service
+							.releaseIdempotency({ userId: actor.userId, idempotencyKey, leaseOwner })
+							.catch(() => {});
+					} else if (error.status >= 400 && error.status < 500) {
+						const errRes = toErrorResponse(error, options.requestId);
+						await mount.service
+							.completeIdempotency({
+								userId: actor.userId,
+								idempotencyKey,
+								leaseOwner,
+								httpStatus: errRes.status,
+								responseJson: errRes.body,
+								expiresAt: new Date(Date.now() + mount.service.idempotencyTtlMs),
+							})
+							.catch(() => {});
+					}
+					idempotencySettled = true;
+				}
+				if (streamStarted && options.streamWriter) {
+					if (!(error instanceof HttpApiError && error.code === "CONFLICT")) {
+						if (!(error instanceof HttpApiError && error.details)) {
+							options.streamWriter.writeFrame({
+								event: "error",
+								data: {
+									code: error instanceof HttpApiError ? error.code : "INTERNAL_ERROR",
+									message: error instanceof Error ? error.message : String(error),
+									stop_reason: "error",
+								},
+							});
+						}
+					}
+					return { idempotencyOutcome, streamed: true };
+				}
+				throw error;
+			} finally {
+				if (renewTimer) clearInterval(renewTimer);
+			}
+		} catch (error) {
+			return { streamed: false, response: toErrorResponse(error, options.requestId) };
+		}
+	}
+
 	private async handleSessionRequest(
 		req: OpsHttpRequest,
 		pathname: string,
@@ -194,8 +530,18 @@ export class OpsHttpServer {
 		}
 
 		try {
-			const actor = this.authenticateSessionActor(req.headers);
 			const method = req.method.toUpperCase();
+			if (route.kind === "messages" && method === "POST") {
+				const exec = await this.executePostMessages({
+					headers: req.headers,
+					rawBody: req.body,
+					sessionId: route.sessionId,
+					requestId,
+				});
+				return exec.response ?? envelopeError(500, "INTERNAL_ERROR", requestId, "未生成 HTTP 响应");
+			}
+
+			const actor = this.authenticateSessionActor(req.headers);
 			const maxBytes = mount.maxBodyBytes ?? DEFAULT_MAX_JSON_BODY_BYTES;
 
 			if (route.kind === "collection") {
@@ -236,17 +582,6 @@ export class OpsHttpServer {
 					const limit = parseCursorLimitParam(parsedUrl.searchParams.get("limit"), 50, 200);
 					const cursor = parsedUrl.searchParams.get("cursor")?.trim() || undefined;
 					const result = await mount.service.listMessages(actor.userId, sessionId, { limit, cursor });
-					return envelopeSuccess(200, requestId, result);
-				}
-				if (method === "POST") {
-					const rawBody = parseJsonBody(req.body, maxBytes);
-					const body = validateSchema(SendMessageBodySchema, rawBody);
-					const result = await mount.service.sendMessage({
-						userId: actor.userId,
-						sessionId,
-						content: body.content,
-						requestId,
-					});
 					return envelopeSuccess(200, requestId, result);
 				}
 				return envelopeError(405, "METHOD_NOT_ALLOWED", requestId, `不支持的方法：${method}`);
@@ -379,73 +714,51 @@ export class OpsHttpServer {
 			const parsedUrl = new URL(url, "http://localhost");
 			const route = matchSessionRoute(parsedUrl.pathname);
 			if (route?.kind === "messages") {
-				let wantsStream = acceptsEventStream(req.headers);
-				let validatedBody: { content: string; stream?: boolean };
-				let actor: AuthenticatedHttpActor;
-				let sessionId: string;
+				const abortController = new AbortController();
+				const onClose = () => {
+					if (!res.writableEnded) abortController.abort();
+				};
+				req.on("aborted", onClose);
+				res.on("close", onClose);
+				let streamBegun = false;
 				try {
-					actor = this.authenticateSessionActor(req.headers);
-					sessionId = validateSessionIdParam(route.sessionId);
-					const parsed = parseJsonBody(rawBody, maxBodyBytes);
-					validatedBody = validateSchema(SendMessageBodySchema, parsed);
-					if (validatedBody.stream === true) wantsStream = true;
-					else if (validatedBody.stream === false) wantsStream = false;
-					if (wantsStream) {
-						// 先校验会话归属再切换 SSE 响应头，避免越权/不存在会话返回 200 stream。
-						await mount.service.getSession(actor.userId, sessionId);
-					}
-				} catch (error) {
-					const errRes = toErrorResponse(error, requestId);
-					res.writeHead(errRes.status, errRes.headers);
-					res.end(errRes.body);
-					return;
-				}
-
-				if (wantsStream) {
-					const abortController = new AbortController();
-					const onClose = () => {
-						if (!res.writableEnded) abortController.abort();
-					};
-					req.on("close", onClose);
-					res.writeHead(200, {
-						"Content-Type": "text/event-stream; charset=utf-8",
-						"Cache-Control": "no-cache, no-transform",
-						Connection: "keep-alive",
-						"X-Accel-Buffering": "no",
-						"X-Request-Id": requestId,
-					});
-					res.flushHeaders?.();
-					try {
-						await mount.service.sendMessage({
-							userId: actor.userId,
-							sessionId,
-							content: validatedBody.content,
-							requestId,
-							signal: abortController.signal,
-							onEvent: (frame) => {
+					const exec = await this.executePostMessages({
+						headers: req.headers,
+						rawBody,
+						sessionId: route.sessionId,
+						requestId,
+						signal: abortController.signal,
+						streamWriter: {
+							begin: (extraHeaders = {}) => {
+								streamBegun = true;
+								res.writeHead(200, {
+									"Content-Type": "text/event-stream; charset=utf-8",
+									"Cache-Control": "no-cache, no-transform",
+									Connection: "keep-alive",
+									"X-Accel-Buffering": "no",
+									"X-Request-Id": requestId,
+									...extraHeaders,
+								});
+								res.flushHeaders?.();
+							},
+							writeFrame: (frame) => {
 								if (!res.writableEnded && !res.destroyed) {
-									res.write(`event: ${frame.event}\ndata: ${JSON.stringify(frame.data)}\n\n`);
+									res.write(formatSseFrame(frame));
 								}
 							},
-						});
-					} catch (error) {
-						// sendMessage 在出错/中断前通常已发送 event:error；若在此前抛错则兜底推一帧 error。
-						if (!(error instanceof HttpApiError && error.code === "CONFLICT")) {
-							if (!res.writableEnded && !res.destroyed && !(error instanceof HttpApiError && error.details)) {
-								const errPayload = {
-									code: error instanceof HttpApiError ? error.code : "INTERNAL_ERROR",
-									message: error instanceof Error ? error.message : String(error),
-									stop_reason: "error",
-								};
-								res.write(`event: error\ndata: ${JSON.stringify(errPayload)}\n\n`);
-							}
-						}
-					} finally {
-						req.off("close", onClose);
-						if (!res.writableEnded) res.end();
+						},
+					});
+					if (!streamBegun && exec.response) {
+						res.writeHead(exec.response.status, exec.response.headers);
+						res.end(exec.response.body);
+					} else if (!res.writableEnded) {
+						res.end();
 					}
-					return;
+				} finally {
+					req.off("aborted", onClose);
+					res.off("close", onClose);
 				}
+				return;
 			}
 		}
 

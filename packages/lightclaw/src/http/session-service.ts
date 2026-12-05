@@ -9,9 +9,14 @@ import type { LightClawConfig } from "../config.js";
 import type { GoalStore } from "../goals/store.js";
 import type { SandboxConfig } from "../sandbox.js";
 import {
+	type BeginIdempotencyInput,
+	type BeginIdempotencyResult,
+	type CompleteIdempotencyInput,
 	INTERRUPTED_MESSAGE_CONTENT,
 	type MessageRecord,
 	type ReconciledInterruptedSession,
+	type ReleaseIdempotencyInput,
+	type RenewIdempotencyLeaseInput,
 	type SessionRecord,
 	type SessionRepository,
 } from "../storage/session-repository.js";
@@ -99,6 +104,7 @@ export interface SendSessionMessageInput {
 	requestId: string;
 	signal?: AbortSignal;
 	onEvent?: (event: SessionStreamEvent) => void;
+	onBeforeDone?: (result: SendSessionMessageResult) => Promise<void> | void;
 }
 
 export interface SendSessionMessageResult {
@@ -168,8 +174,42 @@ export function toMessageDto(record: MessageRecord): MessageDto {
 export class HttpSessionService {
 	private readonly sessionQueues = new Map<string, Promise<void>>();
 	private readonly activeAborts = new Map<string, Set<AbortController>>();
+	private lastIdempotencyPurgeAt = 0;
 
 	constructor(private readonly options: HttpSessionServiceOptions) {}
+
+	get idempotencyTtlMs(): number {
+		return this.options.config.idempotencyTtlMs ?? 86_400_000;
+	}
+
+	get idempotencyLeaseMs(): number {
+		return this.options.config.idempotencyLeaseMs ?? 60_000;
+	}
+
+	async beginIdempotency(input: BeginIdempotencyInput): Promise<BeginIdempotencyResult> {
+		const now = input.now ?? new Date();
+		if (now.getTime() - this.lastIdempotencyPurgeAt >= 300_000) {
+			this.lastIdempotencyPurgeAt = now.getTime();
+			void this.options.repository.purgeExpiredIdempotencyKeys(now).catch(() => {});
+		}
+		return await this.options.repository.beginIdempotency(input);
+	}
+
+	async renewIdempotencyLease(input: RenewIdempotencyLeaseInput): Promise<boolean> {
+		return await this.options.repository.renewIdempotencyLease(input);
+	}
+
+	async completeIdempotency(input: CompleteIdempotencyInput): Promise<boolean> {
+		return await this.options.repository.completeIdempotency(input);
+	}
+
+	async releaseIdempotency(input: ReleaseIdempotencyInput): Promise<boolean> {
+		return await this.options.repository.releaseIdempotency(input);
+	}
+
+	async purgeExpiredIdempotencyKeys(now?: Date): Promise<number> {
+		return await this.options.repository.purgeExpiredIdempotencyKeys(now);
+	}
 
 	async createSession(
 		userId: string,
@@ -461,6 +501,7 @@ export class HttpSessionService {
 					user_message: userDto,
 					assistant_message: assistantDto,
 				};
+				await input.onBeforeDone?.(donePayload);
 				input.onEvent?.({
 					event: "done",
 					data: donePayload,

@@ -105,6 +105,8 @@ export interface LightClawConfig {
 	mysql?: MysqlStoreConfig;
 	llmMode?: LlmExecutionMode;
 	httpApiKeys?: Record<string, string>;
+	idempotencyTtlMs?: number;
+	idempotencyLeaseMs?: number;
 }
 
 function splitList(value: string | undefined): string[] {
@@ -417,6 +419,18 @@ function loadBase(env: NodeJS.ProcessEnv = process.env): LightClawConfig {
 		mysql,
 		llmMode,
 		httpApiKeys: Object.keys(httpApiKeys).length > 0 ? httpApiKeys : undefined,
+		idempotencyTtlMs: positiveInteger(
+			env.LIGHTCLAW_IDEMPOTENCY_TTL_MS,
+			86_400_000,
+			"LIGHTCLAW_IDEMPOTENCY_TTL_MS",
+			2_147_483_647,
+		),
+		idempotencyLeaseMs: positiveInteger(
+			env.LIGHTCLAW_IDEMPOTENCY_LEASE_MS,
+			60_000,
+			"LIGHTCLAW_IDEMPOTENCY_LEASE_MS",
+			3_600_000,
+		),
 	};
 }
 

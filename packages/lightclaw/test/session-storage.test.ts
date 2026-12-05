@@ -448,3 +448,316 @@ describe("MysqlSessionRepository 连接池、迁移与 FOR UPDATE 事务逻辑",
 		expect(fake.ops.map((o) => o.op)).toContain("release");
 	});
 });
+
+describe("SessionRepository 幂等键生命周期、租约接管与 TTL 清理", () => {
+	it("SqliteSessionRepository 覆盖获取、并发冲突、完成重放、参数不匹配、租约接管、TTL 清理与崩溃清理", async () => {
+		const store = new SqliteControlStore(":memory:");
+		const repo = new SqliteSessionRepository(store);
+		await repo.init();
+		const t0 = new Date("2026-12-05T10:00:00.000Z");
+
+		expect(
+			await repo.beginIdempotency({
+				userId: "alice",
+				idempotencyKey: "k1",
+				sessionId: "s1",
+				requestHash: "hash-a",
+				leaseOwner: "owner-1",
+				leaseTtlMs: 1_000,
+				recordTtlMs: 10_000,
+				now: t0,
+			}),
+		).toEqual({ outcome: "acquired", takenOver: false });
+
+		// 租约未过期：同 hash 返回 in_progress，不同 hash 返回 mismatch
+		expect(
+			await repo.beginIdempotency({
+				userId: "alice",
+				idempotencyKey: "k1",
+				sessionId: "s1",
+				requestHash: "hash-a",
+				leaseOwner: "owner-2",
+				leaseTtlMs: 1_000,
+				recordTtlMs: 10_000,
+				now: new Date(t0.getTime() + 500),
+			}),
+		).toMatchObject({ outcome: "in_progress" });
+		expect(
+			await repo.beginIdempotency({
+				userId: "alice",
+				idempotencyKey: "k1",
+				sessionId: "s1",
+				requestHash: "hash-b",
+				leaseOwner: "owner-2",
+				leaseTtlMs: 1_000,
+				recordTtlMs: 10_000,
+				now: new Date(t0.getTime() + 500),
+			}),
+		).toEqual({ outcome: "mismatch" });
+
+		// 不同用户可以使用相同的 idempotencyKey
+		expect(
+			await repo.beginIdempotency({
+				userId: "bob",
+				idempotencyKey: "k1",
+				sessionId: "s-bob",
+				requestHash: "hash-bob",
+				leaseOwner: "owner-bob",
+				leaseTtlMs: 1_000,
+				recordTtlMs: 10_000,
+				now: t0,
+			}),
+		).toEqual({ outcome: "acquired", takenOver: false });
+
+		// 租约过期后允许新持有者接管，且旧持有者无法完成或释放
+		expect(
+			await repo.beginIdempotency({
+				userId: "alice",
+				idempotencyKey: "k1",
+				sessionId: "s1",
+				requestHash: "hash-a",
+				leaseOwner: "owner-2",
+				leaseTtlMs: 2_000,
+				recordTtlMs: 10_000,
+				now: new Date(t0.getTime() + 1_500),
+			}),
+		).toEqual({ outcome: "acquired", takenOver: true });
+
+		expect(
+			await repo.completeIdempotency({
+				userId: "alice",
+				idempotencyKey: "k1",
+				leaseOwner: "owner-1",
+				httpStatus: 200,
+				responseJson: '{"stale":true}',
+				expiresAt: new Date(t0.getTime() + 10_000),
+			}),
+		).toBe(false);
+		expect(await repo.releaseIdempotency({ userId: "alice", idempotencyKey: "k1", leaseOwner: "owner-1" })).toBe(
+			false,
+		);
+
+		expect(
+			await repo.completeIdempotency({
+				userId: "alice",
+				idempotencyKey: "k1",
+				leaseOwner: "owner-2",
+				httpStatus: 200,
+				responseJson: '{"code":"OK","data":{"ok":1}}',
+				expiresAt: new Date(t0.getTime() + 10_000),
+			}),
+		).toBe(true);
+
+		expect(
+			await repo.beginIdempotency({
+				userId: "alice",
+				idempotencyKey: "k1",
+				sessionId: "s1",
+				requestHash: "hash-a",
+				leaseOwner: "owner-3",
+				leaseTtlMs: 1_000,
+				recordTtlMs: 10_000,
+				now: new Date(t0.getTime() + 3_000),
+			}),
+		).toEqual({ outcome: "replay", httpStatus: 200, responseJson: '{"code":"OK","data":{"ok":1}}' });
+
+		// TTL 过期后清理并允许以新请求复用 key
+		expect(await repo.purgeExpiredIdempotencyKeys(new Date(t0.getTime() + 20_000))).toBe(2);
+		expect(
+			await repo.beginIdempotency({
+				userId: "alice",
+				idempotencyKey: "k1",
+				sessionId: "s1",
+				requestHash: "hash-new",
+				leaseOwner: "owner-4",
+				leaseTtlMs: 1_000,
+				recordTtlMs: 10_000,
+				now: new Date(t0.getTime() + 21_000),
+			}),
+		).toEqual({ outcome: "acquired", takenOver: false });
+
+		// reconcileInterruptedSessions 清理悬空会话关联的 in_progress 幂等键
+		const crashed = await repo.createSession({ userId: "alice", title: "crashed-idem" });
+		await repo.appendMessage({ sessionId: crashed.id, userId: "alice", role: "user", content: "dangling" });
+		await repo.beginIdempotency({
+			userId: "alice",
+			idempotencyKey: "k-crash",
+			sessionId: crashed.id,
+			requestHash: "hash-crash",
+			leaseOwner: "dead-owner",
+			leaseTtlMs: 60_000,
+			recordTtlMs: 60_000,
+		});
+		const reconciled = await repo.reconcileInterruptedSessions();
+		expect(reconciled).toHaveLength(1);
+		expect(
+			await repo.beginIdempotency({
+				userId: "alice",
+				idempotencyKey: "k-crash",
+				sessionId: crashed.id,
+				requestHash: "hash-crash",
+				leaseOwner: "recovered-owner",
+				leaseTtlMs: 60_000,
+				recordTtlMs: 60_000,
+			}),
+		).toEqual({ outcome: "acquired", takenOver: false });
+
+		store.close();
+	});
+
+	it("MysqlSessionRepository beginIdempotency 处理 ER_DUP_ENTRY + FOR UPDATE 冲突/重放/租约接管", async () => {
+		const storeMap = new Map<
+			string,
+			{
+				id: number;
+				session_id: string;
+				request_hash: string;
+				status: string;
+				lease_owner: string | null;
+				http_status: number | null;
+				response_json: string | null;
+				lease_expires_at: Date;
+				expires_at: Date;
+			}
+		>();
+		let nextId = 1;
+		const ops: string[] = [];
+
+		const runSql = async (sql: string, params: MysqlParams = []): Promise<[unknown, unknown]> => {
+			const normalized = sql.replace(/\s+/g, " ").trim();
+			ops.push(normalized);
+			if (normalized.startsWith("INSERT INTO idempotency_keys")) {
+				const key = `${String(params[0])}:${String(params[1])}`;
+				if (storeMap.has(key)) {
+					const dup = Object.assign(new Error("Duplicate entry"), { code: "ER_DUP_ENTRY", errno: 1062 });
+					throw dup;
+				}
+				storeMap.set(key, {
+					id: nextId++,
+					session_id: String(params[2]),
+					request_hash: String(params[3]),
+					status: "in_progress",
+					lease_owner: String(params[4]),
+					http_status: null,
+					response_json: null,
+					lease_expires_at: params[5] as Date,
+					expires_at: params[6] as Date,
+				});
+				return [{ insertId: nextId - 1, affectedRows: 1 }, []];
+			}
+			if (normalized.includes("FROM idempotency_keys") && normalized.includes("FOR UPDATE")) {
+				const key = `${String(params[0])}:${String(params[1])}`;
+				const row = storeMap.get(key);
+				return [row ? [row] : [], []];
+			}
+			if (normalized.startsWith("UPDATE idempotency_keys SET session_id = ?, lease_owner = ?")) {
+				const targetId = Number(params[5]);
+				for (const row of storeMap.values()) {
+					if (row.id === targetId) {
+						row.session_id = String(params[0]);
+						row.lease_owner = String(params[1]);
+						row.lease_expires_at = params[2] as Date;
+						row.expires_at = params[3] as Date;
+						return [{ affectedRows: 1 }, []];
+					}
+				}
+				return [{ affectedRows: 0 }, []];
+			}
+			if (normalized.startsWith("UPDATE idempotency_keys SET status = 'completed'")) {
+				const key = `${String(params[4])}:${String(params[5])}`;
+				const row = storeMap.get(key);
+				if (row && row.status === "in_progress" && row.lease_owner === String(params[6])) {
+					row.status = "completed";
+					row.http_status = Number(params[0]);
+					row.response_json = String(params[1]);
+					row.expires_at = params[2] as Date;
+					return [{ affectedRows: 1 }, []];
+				}
+				return [{ affectedRows: 0 }, []];
+			}
+			return [{ affectedRows: 1 }, []];
+		};
+
+		const conn: MysqlConnectionLike = {
+			execute: runSql,
+			query: runSql,
+			beginTransaction: async () => {},
+			commit: async () => {},
+			rollback: async () => {},
+			release: () => {},
+		};
+		const pool: MysqlPoolLike = {
+			execute: runSql,
+			query: runSql,
+			getConnection: async () => conn,
+			end: async () => {},
+		};
+		const repo = new MysqlSessionRepository({ pool });
+		const t0 = new Date("2026-12-05T10:00:00.000Z");
+
+		expect(
+			await repo.beginIdempotency({
+				userId: "alice",
+				idempotencyKey: "mk-1",
+				sessionId: "s1",
+				requestHash: "h1",
+				leaseOwner: "o1",
+				leaseTtlMs: 1_000,
+				recordTtlMs: 60_000,
+				now: t0,
+			}),
+		).toEqual({ outcome: "acquired", takenOver: false });
+
+		expect(
+			await repo.beginIdempotency({
+				userId: "alice",
+				idempotencyKey: "mk-1",
+				sessionId: "s1",
+				requestHash: "h1",
+				leaseOwner: "o2",
+				leaseTtlMs: 1_000,
+				recordTtlMs: 60_000,
+				now: new Date(t0.getTime() + 200),
+			}),
+		).toMatchObject({ outcome: "in_progress" });
+
+		// 租约过期接管
+		expect(
+			await repo.beginIdempotency({
+				userId: "alice",
+				idempotencyKey: "mk-1",
+				sessionId: "s1",
+				requestHash: "h1",
+				leaseOwner: "o2",
+				leaseTtlMs: 5_000,
+				recordTtlMs: 60_000,
+				now: new Date(t0.getTime() + 2_000),
+			}),
+		).toEqual({ outcome: "acquired", takenOver: true });
+
+		expect(
+			await repo.completeIdempotency({
+				userId: "alice",
+				idempotencyKey: "mk-1",
+				leaseOwner: "o2",
+				httpStatus: 200,
+				responseJson: '{"ok":true}',
+				expiresAt: new Date(t0.getTime() + 60_000),
+			}),
+		).toBe(true);
+
+		expect(
+			await repo.beginIdempotency({
+				userId: "alice",
+				idempotencyKey: "mk-1",
+				sessionId: "s1",
+				requestHash: "h1",
+				leaseOwner: "o3",
+				leaseTtlMs: 5_000,
+				recordTtlMs: 60_000,
+				now: new Date(t0.getTime() + 3_000),
+			}),
+		).toEqual({ outcome: "replay", httpStatus: 200, responseJson: '{"ok":true}' });
+		expect(ops.some((sql) => sql.includes("FOR UPDATE"))).toBe(true);
+	});
+});

@@ -218,9 +218,19 @@ export function buildOpenApiDocument(options: OpenApiOptions = {}): Record<strin
 					},
 				},
 				post: {
-					summary: "Send user message and run agent (JSON or SSE text/event-stream)",
+					summary: "Send user message and run agent (JSON or SSE text/event-stream, supports Idempotency-Key)",
 					security: [{ bearerAuth: [] }, { apiKeyHeader: [] }],
-					parameters: [{ name: "session_id", in: "path", required: true, schema: { type: "string" } }],
+					parameters: [
+						{ name: "session_id", in: "path", required: true, schema: { type: "string" } },
+						{
+							name: "Idempotency-Key",
+							in: "header",
+							required: false,
+							description:
+								"Optional idempotency key (1-128 chars [A-Za-z0-9._:-]). Replays completed responses with X-Idempotency-Replayed: true in the requested format (JSON or SSE).",
+							schema: { type: "string", minLength: 1, maxLength: 128 },
+						},
+					],
 					requestBody: {
 						required: true,
 						content: {
@@ -242,11 +252,19 @@ export function buildOpenApiDocument(options: OpenApiOptions = {}): Record<strin
 							},
 						},
 						"400": {
-							description: "Validation error",
+							description: "Validation error or invalid Idempotency-Key",
 							content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } },
 						},
 						"404": {
 							description: "Session not found",
+							content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } },
+						},
+						"409": {
+							description: "Idempotency-Key is currently in_progress (active lease)",
+							content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } },
+						},
+						"422": {
+							description: "Idempotency-Key reused with a different request payload or session",
 							content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } },
 						},
 					},

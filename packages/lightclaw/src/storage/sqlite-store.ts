@@ -8,6 +8,9 @@ import { physicalPath } from "../goals/control.js";
 import type { PolicyDecision } from "../policy/decide.js";
 import {
 	type AppendMessageInput,
+	type BeginIdempotencyInput,
+	type BeginIdempotencyResult,
+	type CompleteIdempotencyInput,
 	type CreateSessionInput,
 	type CursorPage,
 	decodeMessageCursor,
@@ -19,6 +22,8 @@ import {
 	type MessageRole,
 	normalizePageLimit,
 	type ReconciledInterruptedSession,
+	type ReleaseIdempotencyInput,
+	type RenewIdempotencyLeaseInput,
 	type SessionRecord,
 	type SessionRepository,
 	type SessionRepositoryHealth,
@@ -297,6 +302,29 @@ CREATE TABLE IF NOT EXISTS messages (
 	created_at TEXT NOT NULL,
 	UNIQUE (session_id, seq)
 );
+`,
+	},
+	{
+		version: 3,
+		sql: `
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	user_id TEXT NOT NULL,
+	idempotency_key TEXT NOT NULL,
+	session_id TEXT NOT NULL,
+	request_hash TEXT NOT NULL,
+	status TEXT NOT NULL,
+	lease_owner TEXT,
+	http_status INTEGER,
+	response_json TEXT,
+	lease_expires_at TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	UNIQUE (user_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_idempotency_expires ON idempotency_keys (expires_at);
+CREATE INDEX IF NOT EXISTS idx_idempotency_status_lease ON idempotency_keys (status, lease_expires_at);
 `,
 	},
 ];
@@ -1134,6 +1162,9 @@ export class SqliteControlStore {
 			const updateSessionStmt = this.db.prepare(
 				"UPDATE sessions SET message_count = ?, updated_at = ? WHERE id = ? AND user_id = ?",
 			);
+			const deleteInProgressIdempotencyStmt = this.db.prepare(
+				"DELETE FROM idempotency_keys WHERE session_id = ? AND status = 'in_progress'",
+			);
 
 			for (const row of danglingRows) {
 				const sessionId = asString(row.session_id);
@@ -1154,6 +1185,7 @@ export class SqliteControlStore {
 					now,
 				);
 				updateSessionStmt.run(assistantSeq, now, sessionId, userId);
+				deleteInProgressIdempotencyStmt.run(sessionId);
 				reconciled.push({
 					sessionId,
 					userId,
@@ -1165,6 +1197,12 @@ export class SqliteControlStore {
 				});
 			}
 
+			// 启动核对同步清理已过期与租约超时的 in_progress 幂等记录，保持与中断补偿语义一致。
+			this.db.prepare("DELETE FROM idempotency_keys WHERE expires_at <= ?").run(now);
+			this.db
+				.prepare("DELETE FROM idempotency_keys WHERE status = 'in_progress' AND lease_expires_at <= ?")
+				.run(now);
+
 			this.db.exec("COMMIT;");
 			return reconciled;
 		} catch (error) {
@@ -1173,6 +1211,166 @@ export class SqliteControlStore {
 			} catch {}
 			throw error;
 		}
+	}
+
+	beginIdempotency(input: BeginIdempotencyInput): BeginIdempotencyResult {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		const now = input.now ?? new Date();
+		const nowMs = now.getTime();
+		const nowIso = now.toISOString();
+		const leaseExpiresIso = new Date(nowMs + Math.max(100, input.leaseTtlMs)).toISOString();
+		const expiresIso = new Date(nowMs + Math.max(100, input.recordTtlMs)).toISOString();
+
+		this.db.exec("BEGIN IMMEDIATE;");
+		try {
+			const existing = this.db
+				.prepare(
+					`SELECT id, request_hash, status, http_status, response_json, lease_expires_at, expires_at
+					FROM idempotency_keys
+					WHERE user_id = ? AND idempotency_key = ?`,
+				)
+				.get(input.userId, input.idempotencyKey) as Record<string, unknown> | undefined;
+
+			if (!existing) {
+				this.db
+					.prepare(
+						`INSERT INTO idempotency_keys (
+							user_id, idempotency_key, session_id, request_hash, status,
+							lease_owner, http_status, response_json,
+							lease_expires_at, expires_at, created_at, updated_at
+						) VALUES (?, ?, ?, ?, 'in_progress', ?, NULL, NULL, ?, ?, ?, ?)`,
+					)
+					.run(
+						input.userId,
+						input.idempotencyKey,
+						input.sessionId,
+						input.requestHash,
+						input.leaseOwner,
+						leaseExpiresIso,
+						expiresIso,
+						nowIso,
+						nowIso,
+					);
+				this.db.exec("COMMIT;");
+				return { outcome: "acquired", takenOver: false };
+			}
+
+			const existingId = asNumber(existing.id);
+			const existingExpiresMs = Date.parse(asString(existing.expires_at));
+			if (Number.isFinite(existingExpiresMs) && existingExpiresMs <= nowMs) {
+				this.db
+					.prepare(
+						`UPDATE idempotency_keys
+						SET session_id = ?, request_hash = ?, status = 'in_progress', lease_owner = ?,
+							http_status = NULL, response_json = NULL,
+							lease_expires_at = ?, expires_at = ?, created_at = ?, updated_at = ?
+						WHERE id = ?`,
+					)
+					.run(
+						input.sessionId,
+						input.requestHash,
+						input.leaseOwner,
+						leaseExpiresIso,
+						expiresIso,
+						nowIso,
+						nowIso,
+						existingId,
+					);
+				this.db.exec("COMMIT;");
+				return { outcome: "acquired", takenOver: false };
+			}
+
+			if (asString(existing.request_hash) !== input.requestHash) {
+				this.db.exec("COMMIT;");
+				return { outcome: "mismatch" };
+			}
+
+			const status = asString(existing.status);
+			if (status === "completed") {
+				const httpStatus = asNumber(existing.http_status) || 200;
+				const responseJson = asString(existing.response_json);
+				this.db.exec("COMMIT;");
+				return { outcome: "replay", httpStatus, responseJson };
+			}
+
+			const leaseExpiresAt = asString(existing.lease_expires_at);
+			const leaseExpiresMs = Date.parse(leaseExpiresAt);
+			if (Number.isFinite(leaseExpiresMs) && leaseExpiresMs > nowMs) {
+				this.db.exec("COMMIT;");
+				return { outcome: "in_progress", leaseExpiresAt };
+			}
+
+			this.db
+				.prepare(
+					`UPDATE idempotency_keys
+					SET session_id = ?, lease_owner = ?, lease_expires_at = ?, expires_at = ?, updated_at = ?
+					WHERE id = ?`,
+				)
+				.run(input.sessionId, input.leaseOwner, leaseExpiresIso, expiresIso, nowIso, existingId);
+			this.db.exec("COMMIT;");
+			return { outcome: "acquired", takenOver: true };
+		} catch (error) {
+			try {
+				this.db.exec("ROLLBACK;");
+			} catch {}
+			throw error;
+		}
+	}
+
+	renewIdempotencyLease(input: RenewIdempotencyLeaseInput): boolean {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		const nowIso = (input.now ?? new Date()).toISOString();
+		const res = this.db
+			.prepare(
+				`UPDATE idempotency_keys
+				SET lease_expires_at = ?, updated_at = ?
+				WHERE user_id = ? AND idempotency_key = ? AND status = 'in_progress' AND lease_owner = ?`,
+			)
+			.run(input.leaseExpiresAt.toISOString(), nowIso, input.userId, input.idempotencyKey, input.leaseOwner);
+		return res.changes === 1;
+	}
+
+	completeIdempotency(input: CompleteIdempotencyInput): boolean {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		const nowIso = (input.now ?? new Date()).toISOString();
+		const res = this.db
+			.prepare(
+				`UPDATE idempotency_keys
+				SET status = 'completed', http_status = ?, response_json = ?, expires_at = ?, updated_at = ?
+				WHERE user_id = ? AND idempotency_key = ? AND status = 'in_progress' AND lease_owner = ?`,
+			)
+			.run(
+				input.httpStatus,
+				input.responseJson,
+				input.expiresAt.toISOString(),
+				nowIso,
+				input.userId,
+				input.idempotencyKey,
+				input.leaseOwner,
+			);
+		return res.changes === 1;
+	}
+
+	releaseIdempotency(input: ReleaseIdempotencyInput): boolean {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		const res = this.db
+			.prepare(
+				`DELETE FROM idempotency_keys
+				WHERE user_id = ? AND idempotency_key = ? AND status = 'in_progress' AND lease_owner = ?`,
+			)
+			.run(input.userId, input.idempotencyKey, input.leaseOwner);
+		return res.changes === 1;
+	}
+
+	purgeExpiredIdempotencyKeys(now: Date = new Date()): number {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		const res = this.db.prepare("DELETE FROM idempotency_keys WHERE expires_at <= ?").run(now.toISOString());
+		return Number(res.changes);
 	}
 
 	explainQueryPlan(sql: string, ...params: SQLInputValue[]): Array<{ id: number; parent: number; detail: string }> {
@@ -1261,6 +1459,26 @@ export class SqliteSessionRepository implements SessionRepository {
 
 	async deleteSessionForUser(sessionId: string, userId: string): Promise<boolean> {
 		return this.store.deleteSessionForUser(sessionId, userId);
+	}
+
+	async beginIdempotency(input: BeginIdempotencyInput): Promise<BeginIdempotencyResult> {
+		return this.store.beginIdempotency(input);
+	}
+
+	async renewIdempotencyLease(input: RenewIdempotencyLeaseInput): Promise<boolean> {
+		return this.store.renewIdempotencyLease(input);
+	}
+
+	async completeIdempotency(input: CompleteIdempotencyInput): Promise<boolean> {
+		return this.store.completeIdempotency(input);
+	}
+
+	async releaseIdempotency(input: ReleaseIdempotencyInput): Promise<boolean> {
+		return this.store.releaseIdempotency(input);
+	}
+
+	async purgeExpiredIdempotencyKeys(now?: Date): Promise<number> {
+		return this.store.purgeExpiredIdempotencyKeys(now);
 	}
 
 	async reconcileInterruptedSessions(): Promise<ReconciledInterruptedSession[]> {

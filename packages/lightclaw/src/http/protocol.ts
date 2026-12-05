@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 export type HttpErrorCode =
 	| "OK"
@@ -9,6 +9,7 @@ export type HttpErrorCode =
 	| "METHOD_NOT_ALLOWED"
 	| "CONFLICT"
 	| "PAYLOAD_TOO_LARGE"
+	| "UNPROCESSABLE_ENTITY"
 	| "RATE_LIMITED"
 	| "INTERNAL_ERROR"
 	| "UPSTREAM_UNAVAILABLE";
@@ -119,4 +120,54 @@ export function parseJsonBody(raw: string | undefined, maxBytes = DEFAULT_MAX_JS
 		throw new HttpApiError(400, "INVALID_ARGUMENT", "请求体必须是 JSON 对象");
 	}
 	return parsed;
+}
+
+const IDEMPOTENCY_KEY_REGEX = /^[A-Za-z0-9._:-]{1,128}$/;
+
+export function extractIdempotencyKey(headers: Record<string, string | string[] | undefined>): string | undefined {
+	const raw = headers["idempotency-key"];
+	if (raw === undefined) return undefined;
+	const value = Array.isArray(raw) ? raw[0] : raw;
+	if (value === undefined) return undefined;
+	const trimmed = value.trim();
+	if (!trimmed || !IDEMPOTENCY_KEY_REGEX.test(trimmed)) {
+		throw new HttpApiError(400, "INVALID_ARGUMENT", "Idempotency-Key 格式非法（需 1-128 位字母、数字或 . _ : -）");
+	}
+	return trimmed;
+}
+
+function canonicalizeJsonValue(value: unknown, omitKeys?: ReadonlySet<string>): unknown {
+	if (Array.isArray(value)) {
+		return value.map((item) => canonicalizeJsonValue(item));
+	}
+	if (value && typeof value === "object") {
+		const sorted: Record<string, unknown> = {};
+		const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b));
+		for (const [key, entryValue] of entries) {
+			if (omitKeys?.has(key) || entryValue === undefined) continue;
+			sorted[key] = canonicalizeJsonValue(entryValue);
+		}
+		return sorted;
+	}
+	return value;
+}
+
+/** 计算幂等请求指纹（刻意排除顶层 stream 字段，允许 JSON 与 SSE 跨格式重放）。 */
+export function computeIdempotencyRequestHash(sessionId: string, rawBody: string | undefined): string {
+	const text = rawBody?.trim() ? rawBody : "{}";
+	let payload: unknown;
+	try {
+		const parsed: unknown = JSON.parse(text);
+		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+			payload = {
+				session_id: sessionId,
+				body: canonicalizeJsonValue(parsed, new Set(["stream"])),
+			};
+		} else {
+			payload = { session_id: sessionId, raw_body: rawBody ?? "" };
+		}
+	} catch {
+		payload = { session_id: sessionId, raw_body: rawBody ?? "" };
+	}
+	return createHash("sha256").update(JSON.stringify(payload), "utf8").digest("hex");
 }

@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import { extractPresentedApiKey, HttpApiKeyAuthenticator, parseHttpApiKeys } from "../src/http/auth.js";
 import { buildOpenApiDocument, renderOfflineDocsHtml } from "../src/http/openapi.js";
 import {
+	computeIdempotencyRequestHash,
 	envelopeError,
 	envelopeSuccess,
+	extractIdempotencyKey,
 	HttpApiError,
 	parseJsonBody,
 	resolveRequestId,
@@ -128,5 +130,24 @@ describe("HTTP 协议信封、错误码、TypeBox 校验与 OpenAPI 离线文档
 		const html = renderOfflineDocsHtml();
 		expect(html).toContain("/openapi.json");
 		expect(html).not.toMatch(/https?:\/\//i);
+	});
+
+	it("校验 Idempotency-Key 格式且请求指纹排除 stream 字段", () => {
+		expect(extractIdempotencyKey({})).toBeUndefined();
+		expect(extractIdempotencyKey({ "idempotency-key": "  req-key_01:abc.xyz  " })).toBe("req-key_01:abc.xyz");
+		expect(() => extractIdempotencyKey({ "idempotency-key": "   " })).toThrow(HttpApiError);
+		expect(() => extractIdempotencyKey({ "idempotency-key": "bad key with spaces" })).toThrow(HttpApiError);
+		expect(() => extractIdempotencyKey({ "idempotency-key": "k".repeat(129) })).toThrow(HttpApiError);
+
+		const hNoStream = computeIdempotencyRequestHash("sess-1", JSON.stringify({ content: "hello" }));
+		const hStreamTrue = computeIdempotencyRequestHash("sess-1", JSON.stringify({ stream: true, content: "hello" }));
+		const hStreamFalse = computeIdempotencyRequestHash("sess-1", JSON.stringify({ content: "hello", stream: false }));
+		expect(hStreamTrue).toBe(hNoStream);
+		expect(hStreamFalse).toBe(hNoStream);
+
+		const hDifferentContent = computeIdempotencyRequestHash("sess-1", JSON.stringify({ content: "world" }));
+		const hDifferentSession = computeIdempotencyRequestHash("sess-2", JSON.stringify({ content: "hello" }));
+		expect(hDifferentContent).not.toBe(hNoStream);
+		expect(hDifferentSession).not.toBe(hNoStream);
 	});
 });

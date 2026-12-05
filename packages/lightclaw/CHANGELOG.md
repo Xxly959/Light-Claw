@@ -30,6 +30,7 @@
 
 ### Added
 
+- Add `Idempotency-Key` support on `POST /api/v1/sessions/:id/messages` backed by MySQL 8 (`migrations/mysql/002_idempotency_keys.sql`) and SQLite v3 `idempotency_keys`, with ownership-first checks, `stream`-excluded request hashing, cross-format JSON/SSE replay (`X-Idempotency-Replayed: true`), `409 CONFLICT` / `422 UNPROCESSABLE_ENTITY`, lease renewal and expired-lease takeover, startup reconciliation cleanup, TTL pruning, and release-on-disconnect/5xx vs persist-on-4xx semantics.
 - Add multi-stage monorepo `Dockerfile.app`, `docker-compose.yml` (`app + mysql:8.4`), `.dockerignore`, `.env.example`, updated `config.env.example`, and verified `curl` quickstart in root `README.md`.
 - Add `docs/database-schema.zh-CN.md` (ER diagram, two-store boundaries, InnoDB locking/MVCC notes, HTTP multi-user tool risk disclosure, and captured MySQL 8.4 / SQLite `EXPLAIN` plans) and `scripts/verify-db-explain.mjs`.
 - Mount HTTP session CRUD (`/api/v1/sessions`), SSE streaming (`POST /api/v1/sessions/:id/messages`), `/openapi.json`, and `/docs` on `OpsHttpServer` (`src/ops/server.ts`, `src/http/session-service.ts`) with `LIGHTCLAW_TRANSPORT=http`, `LIGHTCLAW_DB_DRIVER=sqlite|mysql`, `@mariozechner/pi-ai` faux `LIGHTCLAW_LLM_MODE=mock`, and default `untrusted` HTTP tool trust enforcement.
