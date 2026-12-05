@@ -3999,3 +3999,37 @@ LightClaw 原有 `packages/lightclaw/Dockerfile` 仅是工具沙箱容器（Alpi
 
 实际边界：
 - 所有压测基于同机 Docker Desktop 虚拟网络与 `LIGHTCLAW_LLM_MODE=mock`，不反映真实公网链路与 GPU 推理延迟，多实例水平扩展与 Redis 分布式锁/限流压测归入第二批（子项 3）。
+
+
+# 2026-12-05（十三）：第二阶段子项 3（1/3）— Redis 分布式会话锁（Fencing Token）与 Lua 共享限流
+
+问题与动机：
+多实例水平扩展时，单实例进程内 `sessionQueues` 与 `InMemoryUserRateLimiter` 无法跨实例生效：同一会话并发打到两个实例会产生 `context.jsonl` 与消息序号竞争，且用户级限流配额会随实例数倍增。需要基于 `ioredis` + Redis Lua 原子脚本实现带 fencing token 的分布式会话锁与全局令牌桶限流，并在数据库层落盘校验 fencing token、处理跨实例 runner 缓存陈旧与多实例启动并发迁移/中断核对安全。
+
+核心实现：
+1. **依赖引入与数据库 Fencing Token 硬防线**（`package.json`、`package-lock.json`、`migrations/mysql/003_session_fencing_token.sql`、`src/storage/{session-repository,sqlite-store,mysql-store}.ts`）：
+   - 安装 `ioredis@6.1.1` 并核对 `node_modules/ioredis/built/` ESM 导出与类型定义；使用顶层静态导入，无任何 inline import。
+   - 新增 MySQL 迁移 `003_session_fencing_token.sql` 与 SQLite schema v4：为 `sessions` 表增加 `last_fencing_token`；在 `appendMessage` 事务（MySQL `FOR UPDATE` / SQLite `BEGIN IMMEDIATE`）内强制校验 `input.fencingToken < currentLastFencingToken` 时回滚并抛出 `StaleFencingTokenError`（HTTP `409`），否则单调更新 `last_fencing_token`。
+   - MySQL `init()` 增加 `SELECT GET_LOCK('lightclaw_schema_migrations', 30)` 单连接串行锁，防止多实例同时冷启动空库时的迁移竞争。
+   - 新增 `listInterruptedSessionCandidates()`、`reconcileInterruptedSessionById()` 与 `purgeExpiredAndStaleIdempotencyKeys()`，供多实例分布式启动核对按会话抢锁执行。
+2. **Redis 客户端、分布式锁与共享限流**（`src/redis/{client,session-lock,rate-limiter}.ts`）：
+   - `RedisSessionLock` 通过三个原子 Lua 脚本完成获取（`SET lockKey owner PX ttlMs NX` + 单调递增 `fenceKey`，接受数据库 `minFencingToken` 兜底防止 Redis 丢键回退）、心跳续租（`GET == owner` 后 `PEXPIRE`）与比较释放（`GET == owner` 后 `DEL`）。
+   - 等锁采用有界退避重试（`LIGHTCLAW_SESSION_LOCK_WAIT_MS`，默认 `10_000 ms`，超时返回 `409 CONFLICT`）；Redis 不可用按 Fail-Closed 返回 `503 UPSTREAM_UNAVAILABLE`；后台心跳续租返回 `0` 或异常时立即触发 `onLeaseLost` 中止当前运行。
+   - `RedisUserRateLimiter` 使用 Redis 服务端 `TIME` 驱动原子 Lua 令牌桶脚本，多实例消除时钟漂移并共享单用户配额；Redis 故障时 Fail-Closed 返回 `503`。
+3. **跨实例缓存失效、配置项与可观测性接线**（`src/{config,runtime,index}.ts`、`src/http/session-service.ts`、`src/ops/{metrics,server}.ts`）：
+   - `HttpSessionService` 在持锁后比对本地 `lastSessionFencingTokens` 与 `freshSession.lastFencingToken` / 新租约 token，一旦变化（说明中间有其他实例更新过会话）即驱逐本地 `ChannelState` 与 `AgentRunner` 并从共享磁盘 `context.jsonl` 重新加载；另支持 `LIGHTCLAW_DISABLE_RUNNER_CACHE=true` 每次结束即释缓存。
+   - 在 `runner.run()` 前及持久化助手消息前二次调用 `lease.assertValid()`；多实例模式下 `reconcileInterruptedSessions()` 对悬空候选先非阻塞 `tryAcquire`，跳过仍被存活实例持锁的会话。
+   - 新增配置 `LIGHTCLAW_INSTANCE_ID`、`LIGHTCLAW_REDIS_URL`、`LIGHTCLAW_SESSION_LOCK_{MODE,TTL_MS,WAIT_MS}`、`LIGHTCLAW_RATE_LIMIT_BACKEND`、`LIGHTCLAW_DISABLE_RUNNER_CACHE`；新增 `lightclaw_session_lock_acquisitions_total` 指标、`X-LightClaw-Instance` 响应头与 `/readyz` Redis 探针。
+
+影响文件：
+- 新增：`packages/lightclaw/migrations/mysql/003_session_fencing_token.sql`、`packages/lightclaw/src/redis/{client,session-lock,rate-limiter}.ts`、`packages/lightclaw/test/redis-distributed.test.ts`
+- 修改：`package-lock.json`、`packages/lightclaw/package.json`、`packages/lightclaw/src/{config,index,runtime}.ts`、`packages/lightclaw/src/http/session-service.ts`、`packages/lightclaw/src/ops/{metrics,server}.ts`、`packages/lightclaw/src/storage/{mysql-store,session-repository,sqlite-store}.ts`、`packages/lightclaw/test/{sqlite-store,session-storage}.test.ts`、`packages/lightclaw/CHANGELOG.md`、`docs/engineering-change-log.zh-CN.md`
+
+验证命令与观测结果：
+1. `npm run check`（仓库根目录）：退出码 `0`（Biome 检查 798 个文件 0 错误/0 警告、`tsgo --noEmit`、`check:browser-smoke`、`packages/web-ui` 检查全部通过）。
+2. `cd packages/lightclaw && TMPDIR=/private/tmp npx tsx ../../node_modules/vitest/dist/cli.js --run test/sqlite-store.test.ts test/session-storage.test.ts test/http-protocol-auth.test.ts test/http-session-api.test.ts test/ops-server.test.ts test/redis-distributed.test.ts`：退出码 `0`，`Test Files 6 passed (6)`、`Tests 43 passed (43)`。
+   - 新增覆盖：SQLite v4 与 MySQL Mock `StaleFencingTokenError` 拦截、`RedisSessionLock` 获取/比较删除/超时 `409`/不可用 `503`/续租失败立即中止、`RedisUserRateLimiter` 双 `OpsHttpServer` 实例共享配额+补给+宕机 `503`、双 `HttpSessionService` 实例跨节点并发串行+缓存失效重载、`LIGHTCLAW_DISABLE_RUNNER_CACHE=true` 及多实例安全 `reconcileInterruptedSessions()`。
+
+实际边界：
+- 本次单元测试通过内存 `FakeRedisClient` 与 SQLite / MySQL mock pool 离线验证全部锁状态机与双实例协同路径；真实 `redis:7-alpine` + `mysql:8.4` + `nginx` 双容器进程验证将在 Commit 2 完成。
+

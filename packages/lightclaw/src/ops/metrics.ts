@@ -84,6 +84,10 @@ export class MetricsRegistry {
 		this.registerCounter("lightclaw_db_pool_enqueued_total", "Total MySQL pool connection wait enqueue events");
 		this.registerCounter("lightclaw_rate_limit_hits_total", "Total HTTP rate-limiter checks by result");
 		this.registerCounter("lightclaw_idempotency_hits_total", "Total HTTP Idempotency-Key lookups by outcome");
+		this.registerCounter(
+			"lightclaw_session_lock_acquisitions_total",
+			"Total session lock operations by mode and result",
+		);
 		this.setGauge("lightclaw_sse_active_connections", 0);
 	}
 

@@ -110,6 +110,13 @@ export interface LightClawConfig {
 	httpRateLimitEnabled?: boolean;
 	httpRateLimitCapacity?: number;
 	httpRateLimitRefillPerSec?: number;
+	instanceId?: string;
+	redisUrl?: string;
+	sessionLockMode?: "memory" | "redis";
+	sessionLockTtlMs?: number;
+	sessionLockWaitMs?: number;
+	rateLimitBackend?: "memory" | "redis";
+	disableRunnerCache?: boolean;
 	fauxTtftMs?: number;
 	fauxTokensPerSecond?: number;
 }
@@ -445,6 +452,62 @@ function loadBase(env: NodeJS.ProcessEnv = process.env): LightClawConfig {
 		),
 		httpRateLimitRefillPerSec:
 			positiveNumber(env.LIGHTCLAW_RATE_LIMIT_REFILL_PER_SEC, "LIGHTCLAW_RATE_LIMIT_REFILL_PER_SEC", 0, false) ?? 5,
+		...(() => {
+			const instanceId = env.LIGHTCLAW_INSTANCE_ID?.trim() || undefined;
+			const redisUrl = env.LIGHTCLAW_REDIS_URL?.trim() || undefined;
+			const sessionLockMode = parseEnum(
+				env.LIGHTCLAW_SESSION_LOCK_MODE,
+				["memory", "redis"] as const,
+				"LIGHTCLAW_SESSION_LOCK_MODE",
+				redisUrl ? "redis" : "memory",
+			);
+			const rateLimitBackend = parseEnum(
+				env.LIGHTCLAW_RATE_LIMIT_BACKEND,
+				["memory", "redis"] as const,
+				"LIGHTCLAW_RATE_LIMIT_BACKEND",
+				redisUrl ? "redis" : "memory",
+			);
+			const httpRateLimitEnabled = optionalBoolean(
+				env.LIGHTCLAW_RATE_LIMIT_ENABLED,
+				false,
+				"LIGHTCLAW_RATE_LIMIT_ENABLED",
+			);
+			if (!redisUrl && (sessionLockMode === "redis" || (httpRateLimitEnabled && rateLimitBackend === "redis"))) {
+				throw new Error("启用 Redis 分布式锁或限流时必须配置 LIGHTCLAW_REDIS_URL");
+			}
+			const sessionLockTtlMs = positiveInteger(
+				env.LIGHTCLAW_SESSION_LOCK_TTL_MS,
+				30_000,
+				"LIGHTCLAW_SESSION_LOCK_TTL_MS",
+				600_000,
+			);
+			if (sessionLockTtlMs < 1_000) {
+				throw new Error("LIGHTCLAW_SESSION_LOCK_TTL_MS 不能小于 1000");
+			}
+			const sessionLockWaitMs = positiveInteger(
+				env.LIGHTCLAW_SESSION_LOCK_WAIT_MS,
+				10_000,
+				"LIGHTCLAW_SESSION_LOCK_WAIT_MS",
+				300_000,
+			);
+			if (sessionLockWaitMs < 100) {
+				throw new Error("LIGHTCLAW_SESSION_LOCK_WAIT_MS 不能小于 100");
+			}
+			const disableRunnerCache = optionalBoolean(
+				env.LIGHTCLAW_DISABLE_RUNNER_CACHE,
+				false,
+				"LIGHTCLAW_DISABLE_RUNNER_CACHE",
+			);
+			return {
+				instanceId,
+				redisUrl,
+				sessionLockMode,
+				sessionLockTtlMs,
+				sessionLockWaitMs,
+				rateLimitBackend,
+				disableRunnerCache,
+			};
+		})(),
 		fauxTtftMs: (() => {
 			const val = positiveNumber(env.LIGHTCLAW_FAUX_TTFT_MS, "LIGHTCLAW_FAUX_TTFT_MS", 0, true);
 			if (val === undefined) return 0;

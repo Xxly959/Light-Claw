@@ -15,6 +15,7 @@ import {
 	encodeMessageCursor,
 	encodeSessionCursor,
 	INTERRUPTED_MESSAGE_CONTENT,
+	type InterruptedSessionCandidate,
 	type MessageRecord,
 	type MessageRole,
 	type MysqlPoolMetricsSnapshot,
@@ -25,6 +26,7 @@ import {
 	type SessionRecord,
 	type SessionRepository,
 	type SessionRepositoryHealth,
+	StaleFencingTokenError,
 } from "./session-repository.js";
 
 export type MysqlParam = string | number | bigint | boolean | Date | null;
@@ -108,6 +110,7 @@ function mapSessionRow(row: Record<string, unknown>): SessionRecord {
 		modelProvider: asString(row.model_provider),
 		modelId: asString(row.model_id),
 		messageCount: asNumber(row.message_count),
+		lastFencingToken: asNumber(row.last_fencing_token),
 		totalInputTokens: asNumber(row.total_input_tokens),
 		totalOutputTokens: asNumber(row.total_output_tokens),
 		totalCostUsd: Number(asNumber(row.total_cost_usd).toFixed(6)),
@@ -299,65 +302,76 @@ export class MysqlSessionRepository implements SessionRepository {
 		this.assertOpen();
 		if (this.initialized) return;
 
-		await this.pool.execute(`
-			CREATE TABLE IF NOT EXISTS schema_migrations (
-				version INT UNSIGNED NOT NULL,
-				filename VARCHAR(255) NOT NULL,
-				checksum CHAR(64) NOT NULL,
-				applied_at DATETIME(3) NOT NULL,
-				PRIMARY KEY (version)
-			) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
-		`);
-
-		const [appliedRaw] = await this.pool.query(
-			"SELECT version, checksum FROM schema_migrations ORDER BY version ASC",
-		);
-		const applied = new Map<number, string>();
-		for (const row of asRows(appliedRaw)) {
-			applied.set(asNumber(row.version), asString(row.checksum));
-		}
-
-		const files = readdirSync(this.migrationsDir)
-			.filter((name) => /^\d+.*\.sql$/.test(name))
-			.sort((a, b) => a.localeCompare(b));
-
-		for (const filename of files) {
-			const versionMatch = filename.match(/^(\d+)/);
-			if (!versionMatch) continue;
-			const version = Number.parseInt(versionMatch[1], 10);
-			const sql = readFileSync(join(this.migrationsDir, filename), "utf8");
-			const checksum = createHash("sha256").update(sql, "utf8").digest("hex");
-
-			const existingChecksum = applied.get(version);
-			if (existingChecksum !== undefined) {
-				if (existingChecksum !== checksum) {
-					throw new Error(`MySQL 迁移校验失败：${filename} (v${version}) 内容已被修改`);
-				}
-				continue;
+		const migConn = await this.pool.getConnection();
+		try {
+			const [lockRaw] = await migConn.query("SELECT GET_LOCK('lightclaw_schema_migrations', 30) AS acquired");
+			const lockRows = asRows(lockRaw);
+			if (lockRows.length > 0 && lockRows[0].acquired !== undefined && asNumber(lockRows[0].acquired) !== 1) {
+				throw new Error("无法获取 MySQL 迁移锁（lightclaw_schema_migrations）");
 			}
 
-			const conn = await this.pool.getConnection();
-			try {
-				await conn.beginTransaction();
-				for (const statement of splitSqlStatements(sql)) {
-					await conn.query(statement);
+			await migConn.execute(`
+				CREATE TABLE IF NOT EXISTS schema_migrations (
+					version INT UNSIGNED NOT NULL,
+					filename VARCHAR(255) NOT NULL,
+					checksum CHAR(64) NOT NULL,
+					applied_at DATETIME(3) NOT NULL,
+					PRIMARY KEY (version)
+				) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+			`);
+
+			const [appliedRaw] = await migConn.query(
+				"SELECT version, checksum FROM schema_migrations ORDER BY version ASC",
+			);
+			const applied = new Map<number, string>();
+			for (const row of asRows(appliedRaw)) {
+				applied.set(asNumber(row.version), asString(row.checksum));
+			}
+
+			const files = readdirSync(this.migrationsDir)
+				.filter((name) => /^\d+.*\.sql$/.test(name))
+				.sort((a, b) => a.localeCompare(b));
+
+			for (const filename of files) {
+				const versionMatch = filename.match(/^(\d+)/);
+				if (!versionMatch) continue;
+				const version = Number.parseInt(versionMatch[1], 10);
+				const sql = readFileSync(join(this.migrationsDir, filename), "utf8");
+				const checksum = createHash("sha256").update(sql, "utf8").digest("hex");
+
+				const existingChecksum = applied.get(version);
+				if (existingChecksum !== undefined) {
+					if (existingChecksum !== checksum) {
+						throw new Error(`MySQL 迁移校验失败：${filename} (v${version}) 内容已被修改`);
+					}
+					continue;
 				}
-				await conn.execute(
-					"INSERT INTO schema_migrations (version, filename, checksum, applied_at) VALUES (?, ?, ?, ?)",
-					[version, filename, checksum, new Date()],
-				);
-				await conn.commit();
-			} catch (error) {
+
+				await migConn.beginTransaction();
 				try {
-					await conn.rollback();
-				} catch {}
-				throw error;
-			} finally {
-				conn.release();
+					for (const statement of splitSqlStatements(sql)) {
+						await migConn.query(statement);
+					}
+					await migConn.execute(
+						"INSERT INTO schema_migrations (version, filename, checksum, applied_at) VALUES (?, ?, ?, ?)",
+						[version, filename, checksum, new Date()],
+					);
+					await migConn.commit();
+				} catch (error) {
+					try {
+						await migConn.rollback();
+					} catch {}
+					throw error;
+				}
 			}
-		}
 
-		this.initialized = true;
+			this.initialized = true;
+		} finally {
+			try {
+				await migConn.query("SELECT RELEASE_LOCK('lightclaw_schema_migrations')");
+			} catch {}
+			migConn.release();
+		}
 	}
 
 	async createSession(input: CreateSessionInput): Promise<SessionRecord> {
@@ -371,9 +385,9 @@ export class MysqlSessionRepository implements SessionRepository {
 		await this.pool.execute(
 			`INSERT INTO sessions (
 				id, user_id, title, model_provider, model_id,
-				message_count, total_input_tokens, total_output_tokens, total_cost_usd,
+				message_count, last_fencing_token, total_input_tokens, total_output_tokens, total_cost_usd,
 				created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)`,
+			) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?, ?)`,
 			[id, input.userId, title, modelProvider, modelId, now, now],
 		);
 
@@ -384,6 +398,7 @@ export class MysqlSessionRepository implements SessionRepository {
 			modelProvider,
 			modelId,
 			messageCount: 0,
+			lastFencingToken: 0,
 			totalInputTokens: 0,
 			totalOutputTokens: 0,
 			totalCostUsd: 0,
@@ -396,7 +411,7 @@ export class MysqlSessionRepository implements SessionRepository {
 		this.assertOpen();
 		const [rowsRaw] = await this.pool.execute(
 			`SELECT id, user_id, title, model_provider, model_id,
-				message_count, total_input_tokens, total_output_tokens, total_cost_usd,
+				message_count, last_fencing_token, total_input_tokens, total_output_tokens, total_cost_usd,
 				created_at, updated_at
 			FROM sessions
 			WHERE id = ? AND user_id = ?
@@ -419,7 +434,7 @@ export class MysqlSessionRepository implements SessionRepository {
 		const [rowsRaw] = cursor
 			? await this.pool.execute(
 					`SELECT id, user_id, title, model_provider, model_id,
-						message_count, total_input_tokens, total_output_tokens, total_cost_usd,
+						message_count, last_fencing_token, total_input_tokens, total_output_tokens, total_cost_usd,
 						created_at, updated_at
 					FROM sessions
 					WHERE user_id = ? AND (updated_at < ? OR (updated_at = ? AND id < ?))
@@ -429,7 +444,7 @@ export class MysqlSessionRepository implements SessionRepository {
 				)
 			: await this.pool.execute(
 					`SELECT id, user_id, title, model_provider, model_id,
-						message_count, total_input_tokens, total_output_tokens, total_cost_usd,
+						message_count, last_fencing_token, total_input_tokens, total_output_tokens, total_cost_usd,
 						created_at, updated_at
 					FROM sessions
 					WHERE user_id = ?
@@ -461,13 +476,18 @@ export class MysqlSessionRepository implements SessionRepository {
 			await conn.beginTransaction();
 			// InnoDB 行锁：按 session 行串行化并发写入并核验归属，seq = message_count + 1 消除并发冲突。
 			const [lockedRaw] = await conn.execute(
-				"SELECT id, message_count FROM sessions WHERE id = ? AND user_id = ? FOR UPDATE",
+				"SELECT id, message_count, last_fencing_token FROM sessions WHERE id = ? AND user_id = ? FOR UPDATE",
 				[input.sessionId, input.userId],
 			);
 			const lockedRows = asRows(lockedRaw);
 			if (lockedRows.length === 0) {
 				await conn.rollback();
 				return undefined;
+			}
+			const currentFencingToken = asNumber(lockedRows[0].last_fencing_token);
+			if (input.fencingToken !== undefined && input.fencingToken < currentFencingToken) {
+				await conn.rollback();
+				throw new StaleFencingTokenError(input.sessionId, input.fencingToken, currentFencingToken);
 			}
 			const nextSeq = asNumber(lockedRows[0].message_count) + 1;
 
@@ -496,12 +516,13 @@ export class MysqlSessionRepository implements SessionRepository {
 			await conn.execute(
 				`UPDATE sessions
 				SET message_count = ?,
+					last_fencing_token = GREATEST(last_fencing_token, ?),
 					total_input_tokens = total_input_tokens + ?,
 					total_output_tokens = total_output_tokens + ?,
 					total_cost_usd = total_cost_usd + ?,
 					updated_at = ?
 				WHERE id = ? AND user_id = ?`,
-				[nextSeq, inputTokens, outputTokens, costUsd, now, input.sessionId, input.userId],
+				[nextSeq, input.fencingToken ?? 0, inputTokens, outputTokens, costUsd, now, input.sessionId, input.userId],
 			);
 
 			await conn.commit();
@@ -746,9 +767,18 @@ export class MysqlSessionRepository implements SessionRepository {
 		return asHeader(resRaw).affectedRows ?? 0;
 	}
 
-	async reconcileInterruptedSessions(): Promise<ReconciledInterruptedSession[]> {
+	async purgeExpiredAndStaleIdempotencyKeys(now: Date = new Date()): Promise<number> {
 		this.assertOpen();
-		const reconcileNow = new Date();
+		const [r1] = await this.pool.execute("DELETE FROM idempotency_keys WHERE expires_at <= ?", [now]);
+		const [r2] = await this.pool.execute(
+			"DELETE FROM idempotency_keys WHERE status = 'in_progress' AND lease_expires_at <= ?",
+			[now],
+		);
+		return (asHeader(r1).affectedRows ?? 0) + (asHeader(r2).affectedRows ?? 0);
+	}
+
+	async listInterruptedSessionCandidates(): Promise<InterruptedSessionCandidate[]> {
+		this.assertOpen();
 		const [candidatesRaw] = await this.pool.query(
 			`SELECT s.id AS session_id, s.user_id
 			FROM sessions s
@@ -756,88 +786,104 @@ export class MysqlSessionRepository implements SessionRepository {
 				ON m.session_id = s.id AND m.seq = s.message_count
 			WHERE s.message_count > 0 AND m.role = 'user'`,
 		);
-		const candidates = asRows(candidatesRaw);
+		return asRows(candidatesRaw)
+			.map((row) => ({ sessionId: asString(row.session_id), userId: asString(row.user_id) }))
+			.filter((row) => row.sessionId.length > 0 && row.userId.length > 0);
+	}
+
+	async reconcileInterruptedSessionById(
+		sessionId: string,
+		userId: string,
+		fencingToken?: number,
+	): Promise<ReconciledInterruptedSession | undefined> {
+		this.assertOpen();
+		if (!sessionId || !userId) return undefined;
+
+		const conn = await this.pool.getConnection();
+		try {
+			await conn.beginTransaction();
+			const [lockedRaw] = await conn.execute(
+				"SELECT id, message_count, last_fencing_token FROM sessions WHERE id = ? AND user_id = ? FOR UPDATE",
+				[sessionId, userId],
+			);
+			const locked = asRows(lockedRaw);
+			if (locked.length === 0) {
+				await conn.rollback();
+				return undefined;
+			}
+			const currentCount = asNumber(locked[0].message_count);
+			if (currentCount <= 0) {
+				await conn.rollback();
+				return undefined;
+			}
+			const currentFencingToken = asNumber(locked[0].last_fencing_token);
+			if (fencingToken !== undefined && fencingToken < currentFencingToken) {
+				await conn.rollback();
+				throw new StaleFencingTokenError(sessionId, fencingToken, currentFencingToken);
+			}
+			const [lastRaw] = await conn.execute(
+				"SELECT seq, role, content, created_at, request_id, model_id FROM messages WHERE session_id = ? AND seq = ? LIMIT 1",
+				[sessionId, currentCount],
+			);
+			const lastRows = asRows(lastRaw);
+			if (lastRows.length === 0 || asString(lastRows[0].role) !== "user") {
+				await conn.rollback();
+				return undefined;
+			}
+
+			const now = new Date();
+			const assistantSeq = currentCount + 1;
+			const userContent = asString(lastRows[0].content);
+			const userCreatedAt = toIsoTimestamp(lastRows[0].created_at);
+			const requestId = asOptionalString(lastRows[0].request_id);
+			const modelId = asOptionalString(lastRows[0].model_id);
+			await conn.execute(
+				`INSERT INTO messages (
+					session_id, user_id, seq, role, content,
+					request_id, model_id, input_tokens, output_tokens, cost_usd,
+					stop_reason, created_at
+				) VALUES (?, ?, ?, 'assistant', ?, ?, ?, 0, 0, 0, 'interrupted', ?)`,
+				[sessionId, userId, assistantSeq, INTERRUPTED_MESSAGE_CONTENT, requestId ?? null, modelId ?? null, now],
+			);
+			await conn.execute(
+				"UPDATE sessions SET message_count = ?, last_fencing_token = GREATEST(last_fencing_token, ?), updated_at = ? WHERE id = ? AND user_id = ?",
+				[assistantSeq, fencingToken ?? 0, now, sessionId, userId],
+			);
+			await conn.execute("DELETE FROM idempotency_keys WHERE session_id = ? AND status = 'in_progress'", [
+				sessionId,
+			]);
+			await conn.commit();
+			return {
+				sessionId,
+				userId,
+				userSeq: currentCount,
+				userContent,
+				userCreatedAt,
+				assistantSeq,
+				...(requestId ? { requestId } : {}),
+			};
+		} catch (error) {
+			try {
+				await conn.rollback();
+			} catch {}
+			throw error;
+		} finally {
+			conn.release();
+		}
+	}
+
+	async reconcileInterruptedSessions(): Promise<ReconciledInterruptedSession[]> {
+		this.assertOpen();
+		const reconcileNow = new Date();
+		const candidates = await this.listInterruptedSessionCandidates();
 		const reconciled: ReconciledInterruptedSession[] = [];
 
 		for (const candidate of candidates) {
-			const sessionId = asString(candidate.session_id);
-			const userId = asString(candidate.user_id);
-			if (!sessionId || !userId) continue;
-
-			const conn = await this.pool.getConnection();
-			try {
-				await conn.beginTransaction();
-				const [lockedRaw] = await conn.execute(
-					"SELECT id, message_count FROM sessions WHERE id = ? AND user_id = ? FOR UPDATE",
-					[sessionId, userId],
-				);
-				const locked = asRows(lockedRaw);
-				if (locked.length === 0) {
-					await conn.rollback();
-					continue;
-				}
-				const currentCount = asNumber(locked[0].message_count);
-				if (currentCount <= 0) {
-					await conn.rollback();
-					continue;
-				}
-				const [lastRaw] = await conn.execute(
-					"SELECT seq, role, content, created_at, request_id, model_id FROM messages WHERE session_id = ? AND seq = ? LIMIT 1",
-					[sessionId, currentCount],
-				);
-				const lastRows = asRows(lastRaw);
-				if (lastRows.length === 0 || asString(lastRows[0].role) !== "user") {
-					await conn.rollback();
-					continue;
-				}
-
-				const now = new Date();
-				const assistantSeq = currentCount + 1;
-				const userContent = asString(lastRows[0].content);
-				const userCreatedAt = toIsoTimestamp(lastRows[0].created_at);
-				const requestId = asOptionalString(lastRows[0].request_id);
-				const modelId = asOptionalString(lastRows[0].model_id);
-				await conn.execute(
-					`INSERT INTO messages (
-						session_id, user_id, seq, role, content,
-						request_id, model_id, input_tokens, output_tokens, cost_usd,
-						stop_reason, created_at
-					) VALUES (?, ?, ?, 'assistant', ?, ?, ?, 0, 0, 0, 'interrupted', ?)`,
-					[sessionId, userId, assistantSeq, INTERRUPTED_MESSAGE_CONTENT, requestId ?? null, modelId ?? null, now],
-				);
-				await conn.execute("UPDATE sessions SET message_count = ?, updated_at = ? WHERE id = ? AND user_id = ?", [
-					assistantSeq,
-					now,
-					sessionId,
-					userId,
-				]);
-				await conn.execute("DELETE FROM idempotency_keys WHERE session_id = ? AND status = 'in_progress'", [
-					sessionId,
-				]);
-				await conn.commit();
-				reconciled.push({
-					sessionId,
-					userId,
-					userSeq: currentCount,
-					userContent,
-					userCreatedAt,
-					assistantSeq,
-					...(requestId ? { requestId } : {}),
-				});
-			} catch (error) {
-				try {
-					await conn.rollback();
-				} catch {}
-				throw error;
-			} finally {
-				conn.release();
-			}
+			const item = await this.reconcileInterruptedSessionById(candidate.sessionId, candidate.userId);
+			if (item) reconciled.push(item);
 		}
 
-		await this.pool.execute("DELETE FROM idempotency_keys WHERE expires_at <= ?", [reconcileNow]);
-		await this.pool.execute("DELETE FROM idempotency_keys WHERE status = 'in_progress' AND lease_expires_at <= ?", [
-			reconcileNow,
-		]);
+		await this.purgeExpiredAndStaleIdempotencyKeys(reconcileNow);
 
 		return reconciled;
 	}

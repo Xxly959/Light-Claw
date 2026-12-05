@@ -13,7 +13,11 @@ import {
 	type MysqlPoolLike,
 	MysqlSessionRepository,
 } from "../src/storage/mysql-store.js";
-import { INTERRUPTED_MESSAGE_CONTENT, InvalidCursorError } from "../src/storage/session-repository.js";
+import {
+	INTERRUPTED_MESSAGE_CONTENT,
+	InvalidCursorError,
+	StaleFencingTokenError,
+} from "../src/storage/session-repository.js";
 import { SqliteControlStore, SqliteSessionRepository } from "../src/storage/sqlite-store.js";
 
 const roots: string[] = [];
@@ -217,7 +221,7 @@ interface RecordedOp {
 function createFakeMysqlPool(
 	options: {
 		appliedMigrations?: Array<{ version: number; checksum: string }>;
-		lockedSessionRow?: Array<{ id: string; message_count: number }>;
+		lockedSessionRow?: Array<{ id: string; message_count: number; last_fencing_token?: number }>;
 		sessionRow?: Array<Record<string, unknown>>;
 		sessionListRows?: Array<Record<string, unknown>>;
 		messageListRows?: Array<Record<string, unknown>>;
@@ -234,6 +238,12 @@ function createFakeMysqlPool(
 	const runSql = async (sql: string, params?: MysqlParams): Promise<[unknown, unknown]> => {
 		ops.push({ op: "sql", sql, params });
 		const normalized = sql.replace(/\s+/g, " ").trim();
+		if (normalized.startsWith("SELECT GET_LOCK(")) {
+			return [[{ acquired: 1 }], []];
+		}
+		if (normalized.startsWith("SELECT RELEASE_LOCK(")) {
+			return [[{ released: 1 }], []];
+		}
 		if (normalized.startsWith("SELECT version, checksum FROM schema_migrations")) {
 			return [applied, []];
 		}
@@ -828,5 +838,66 @@ describe("SessionRepository 幂等键生命周期、租约接管与 TTL 清理",
 			acquiredTotal: 2,
 			releasedTotal: 1,
 		});
+	});
+
+	it("appendMessage 在 SQLite 与 MySQL 仓储中强制校验 fencing token，拒绝旧持锁者写入", async () => {
+		const store = new SqliteControlStore(":memory:");
+		const sqliteRepo = new SqliteSessionRepository(store);
+		await sqliteRepo.init();
+		const session = await sqliteRepo.createSession({ userId: "alice", title: "fence" });
+
+		// 持锁者 A（fencingToken=2）先写入
+		const msgA = await sqliteRepo.appendMessage({
+			sessionId: session.id,
+			userId: "alice",
+			role: "user",
+			content: "token 2",
+			fencingToken: 2,
+		});
+		expect(msgA?.seq).toBe(1);
+		expect((await sqliteRepo.getSessionForUser(session.id, "alice"))?.lastFencingToken).toBe(2);
+
+		// 持锁者 B 拿着更新后的 token=5 写入，推高 last_fencing_token
+		const msgB = await sqliteRepo.appendMessage({
+			sessionId: session.id,
+			userId: "alice",
+			role: "assistant",
+			content: "token 5",
+			fencingToken: 5,
+		});
+		expect(msgB?.seq).toBe(2);
+		expect((await sqliteRepo.getSessionForUser(session.id, "alice"))?.lastFencingToken).toBe(5);
+
+		// 旧持锁者 A 迟到写回（token=2 < 5）：被硬拒绝并回滚，不写入 messages
+		await expect(
+			sqliteRepo.appendMessage({
+				sessionId: session.id,
+				userId: "alice",
+				role: "assistant",
+				content: "stale token 2",
+				fencingToken: 2,
+			}),
+		).rejects.toThrow(StaleFencingTokenError);
+		const listed = await sqliteRepo.listMessagesForUser(session.id, "alice");
+		expect(listed?.items).toHaveLength(2);
+		store.close();
+
+		// MySQL mock 同样在 FOR UPDATE 事务内校验 last_fencing_token 并回滚
+		const fakeStale = createFakeMysqlPool({
+			lockedSessionRow: [{ id: "s1", message_count: 2, last_fencing_token: 5 }],
+		});
+		const mysqlRepo = new MysqlSessionRepository({ pool: fakeStale.pool });
+		await expect(
+			mysqlRepo.appendMessage({
+				sessionId: "s1",
+				userId: "alice",
+				role: "assistant",
+				content: "stale mysql",
+				fencingToken: 3,
+			}),
+		).rejects.toThrow(StaleFencingTokenError);
+		expect(fakeStale.ops.map((o) => o.op)).toContain("rollback");
+		expect(fakeStale.ops.map((o) => o.op)).toContain("release");
+		expect(fakeStale.ops.some((o) => o.sql?.includes("INSERT INTO messages"))).toBe(false);
 	});
 });

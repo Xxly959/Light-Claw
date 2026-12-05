@@ -39,7 +39,7 @@ describe("SqliteControlStore 存储、租约与 FTS5 检索", () => {
 		const store = new SqliteControlStore(dbPath);
 		expect(store.stats()).toMatchObject({
 			dbPath,
-			schemaVersion: 3,
+			schemaVersion: 4,
 			journalMode: "wal",
 		});
 		expect(statSync(dbPath).mode & 0o777).toBe(0o600);
@@ -47,7 +47,7 @@ describe("SqliteControlStore 存储、租约与 FTS5 检索", () => {
 
 		// 重复打开幂等迁移
 		const reopened = new SqliteControlStore(dbPath);
-		expect(reopened.stats().schemaVersion).toBe(3);
+		expect(reopened.stats().schemaVersion).toBe(4);
 		reopened.close();
 
 		const linkPath = join(root, "control", "link.sqlite");

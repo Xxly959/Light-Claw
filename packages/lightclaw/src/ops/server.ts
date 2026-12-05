@@ -24,7 +24,8 @@ import {
 } from "../http/schemas.js";
 import type { HttpSessionService, SendSessionMessageResult, SessionStreamEvent } from "../http/session-service.js";
 import type { McpServerSnapshot } from "../mcp/types.js";
-import { InvalidCursorError } from "../storage/session-repository.js";
+import { SessionLockTimeoutError, SessionLockUnavailableError } from "../redis/session-lock.js";
+import { InvalidCursorError, StaleFencingTokenError } from "../storage/session-repository.js";
 import type { SqliteAuditQuery, SqliteAuditSummary } from "../storage/sqlite-store.js";
 import type { MetricsRegistry } from "./metrics.js";
 
@@ -54,6 +55,7 @@ export interface OpsServerOptions {
 	host?: string;
 	port: number;
 	authToken?: string;
+	instanceId?: string;
 	metrics?: MetricsRegistry;
 	getHealth: () => { ok: boolean; detail: Record<string, unknown> };
 	getReady: () =>
@@ -166,6 +168,29 @@ interface PostMessagesExecution {
 	response?: OpsHttpResponse;
 }
 
+function normalizeSessionApiError(error: unknown): unknown {
+	if (error instanceof InvalidCursorError) {
+		return new HttpApiError(400, "INVALID_ARGUMENT", error.message);
+	}
+	if (error instanceof SessionLockTimeoutError) {
+		return new HttpApiError(409, "CONFLICT", error.message, { reason: "session_lock_timeout" });
+	}
+	if (error instanceof StaleFencingTokenError) {
+		return new HttpApiError(409, "CONFLICT", error.message, { reason: "stale_fencing_token" });
+	}
+	if (error instanceof SessionLockUnavailableError) {
+		return new HttpApiError(503, "UPSTREAM_UNAVAILABLE", error.message, { reason: "session_lock_unavailable" });
+	}
+	return error;
+}
+
+function hasEmittedStreamError(error: unknown): boolean {
+	if (!(error instanceof HttpApiError) || !error.details || typeof error.details !== "object") {
+		return false;
+	}
+	return "assistant_message" in error.details || "streamed_error_emitted" in error.details;
+}
+
 async function readIncomingBody(req: IncomingMessage, maxBytes: number): Promise<string> {
 	const chunks: Buffer[] = [];
 	let totalBytes = 0;
@@ -276,7 +301,13 @@ export class OpsHttpServer {
 		if (!mount?.rateLimiter) {
 			return { actor };
 		}
-		const decision = await mount.rateLimiter.consume(actor.userId);
+		let decision: Awaited<ReturnType<HttpUserRateLimiter["consume"]>>;
+		try {
+			decision = await mount.rateLimiter.consume(actor.userId);
+		} catch (error) {
+			this.options.metrics?.incCounter("lightclaw_rate_limit_hits_total", { result: "error" });
+			throw error;
+		}
 		this.options.metrics?.incCounter("lightclaw_rate_limit_hits_total", {
 			result: decision.allowed ? "allowed" : "rejected",
 		});
@@ -562,19 +593,20 @@ export class OpsHttpServer {
 					response: this.applyHeaders(envelopeSuccess(200, options.requestId, result), rateLimitHeaders),
 				};
 			} catch (error) {
+				const normalized = normalizeSessionApiError(error);
 				if (idempotencyKey && leaseOwner && !idempotencySettled) {
 					const shouldRelease =
 						Boolean(options.signal?.aborted) ||
-						!(error instanceof HttpApiError) ||
-						error.status === 404 ||
-						error.status === 409 ||
-						error.status >= 500;
+						!(normalized instanceof HttpApiError) ||
+						normalized.status === 404 ||
+						normalized.status === 409 ||
+						normalized.status >= 500;
 					if (shouldRelease) {
 						await mount.service
 							.releaseIdempotency({ userId: actor.userId, idempotencyKey, leaseOwner })
 							.catch(() => {});
-					} else if (error.status >= 400 && error.status < 500) {
-						const errRes = toErrorResponse(error, options.requestId);
+					} else if (normalized.status >= 400 && normalized.status < 500) {
+						const errRes = toErrorResponse(normalized, options.requestId);
 						await mount.service
 							.completeIdempotency({
 								userId: actor.userId,
@@ -589,26 +621,25 @@ export class OpsHttpServer {
 					idempotencySettled = true;
 				}
 				if (streamStarted && options.streamWriter) {
-					if (!(error instanceof HttpApiError && error.code === "CONFLICT")) {
-						if (!(error instanceof HttpApiError && error.details)) {
-							options.streamWriter.writeFrame({
-								event: "error",
-								data: {
-									code: error instanceof HttpApiError ? error.code : "INTERNAL_ERROR",
-									message: error instanceof Error ? error.message : String(error),
-									stop_reason: "error",
-								},
-							});
-						}
+					if (!hasEmittedStreamError(normalized)) {
+						options.streamWriter.writeFrame({
+							event: "error",
+							data: {
+								code: normalized instanceof HttpApiError ? normalized.code : "INTERNAL_ERROR",
+								message: normalized instanceof Error ? normalized.message : String(normalized),
+								stop_reason:
+									normalized instanceof HttpApiError && normalized.status === 409 ? "aborted" : "error",
+							},
+						});
 					}
 					return { idempotencyOutcome, streamed: true };
 				}
-				throw error;
+				throw normalized;
 			} finally {
 				if (renewTimer) clearInterval(renewTimer);
 			}
 		} catch (error) {
-			return { streamed: false, response: toErrorResponse(error, options.requestId) };
+			return { streamed: false, response: toErrorResponse(normalizeSessionApiError(error), options.requestId) };
 		}
 	}
 
@@ -700,10 +731,7 @@ export class OpsHttpServer {
 
 			return envelopeError(404, "SESSION_NOT_FOUND", requestId, "接口路径不存在");
 		} catch (error) {
-			if (error instanceof InvalidCursorError) {
-				return envelopeError(400, "INVALID_ARGUMENT", requestId, error.message);
-			}
-			return toErrorResponse(error, requestId);
+			return toErrorResponse(normalizeSessionApiError(error), requestId);
 		}
 	}
 
@@ -801,12 +829,19 @@ export class OpsHttpServer {
 		return jsonResponse(404, { error: "not_found" });
 	}
 
+	private withInstanceHeaders(headers: Record<string, string>): Record<string, string> {
+		if (!this.options.instanceId) return headers;
+		return { ...headers, "X-LightClaw-Instance": this.options.instanceId };
+	}
+
 	async handleRequest(req: OpsHttpRequest): Promise<OpsHttpResponse> {
 		const startedAt = performance.now();
 		const parsedUrl = new URL(req.url || "/", "http://localhost");
 		const response = await this.dispatchRequest(req, parsedUrl);
 		this.observeHttpMetric(req.method, parsedUrl.pathname, response.status, startedAt);
-		return response;
+		return this.options.instanceId
+			? this.applyHeaders(response, { "X-LightClaw-Instance": this.options.instanceId })
+			: response;
 	}
 
 	private async handleNodeHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -824,7 +859,7 @@ export class OpsHttpServer {
 				rawBody = await readIncomingBody(req, maxBodyBytes);
 			} catch (error) {
 				const errRes = toErrorResponse(error, requestId);
-				res.writeHead(errRes.status, errRes.headers);
+				res.writeHead(errRes.status, this.withInstanceHeaders(errRes.headers));
 				res.end(errRes.body);
 				this.observeHttpMetric(method, parsedUrl.pathname, errRes.status, startedAt);
 				return;
@@ -854,14 +889,17 @@ export class OpsHttpServer {
 								streamBegun = true;
 								this.activeSseConnections += 1;
 								this.options.metrics?.setGauge("lightclaw_sse_active_connections", this.activeSseConnections);
-								res.writeHead(200, {
-									"Content-Type": "text/event-stream; charset=utf-8",
-									"Cache-Control": "no-cache, no-transform",
-									Connection: "keep-alive",
-									"X-Accel-Buffering": "no",
-									"X-Request-Id": requestId,
-									...extraHeaders,
-								});
+								res.writeHead(
+									200,
+									this.withInstanceHeaders({
+										"Content-Type": "text/event-stream; charset=utf-8",
+										"Cache-Control": "no-cache, no-transform",
+										Connection: "keep-alive",
+										"X-Accel-Buffering": "no",
+										"X-Request-Id": requestId,
+										...extraHeaders,
+									}),
+								);
 								res.flushHeaders?.();
 							},
 							writeFrame: (frame) => {
@@ -873,7 +911,7 @@ export class OpsHttpServer {
 					});
 					if (!streamBegun && exec.response) {
 						statusCode = exec.response.status;
-						res.writeHead(exec.response.status, exec.response.headers);
+						res.writeHead(exec.response.status, this.withInstanceHeaders(exec.response.headers));
 						res.end(exec.response.body);
 					} else if (!res.writableEnded) {
 						res.end();
@@ -900,7 +938,7 @@ export class OpsHttpServer {
 			},
 			parsedUrl,
 		);
-		res.writeHead(result.status, result.headers);
+		res.writeHead(result.status, this.withInstanceHeaders(result.headers));
 		res.end(result.body);
 		this.observeHttpMetric(method, parsedUrl.pathname, result.status, startedAt);
 	}

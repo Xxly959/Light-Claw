@@ -35,7 +35,7 @@ import {
 import { GoalStore } from "./goals/store.js";
 import { HttpApiKeyAuthenticator } from "./http/auth.js";
 import { buildOpenApiDocument, renderOfflineDocsHtml } from "./http/openapi.js";
-import { InMemoryUserRateLimiter } from "./http/rate-limit.js";
+import { type HttpUserRateLimiter, InMemoryUserRateLimiter } from "./http/rate-limit.js";
 import { HttpSessionService } from "./http/session-service.js";
 import { CacheCapacityError, IdleResourceCache } from "./idle-cache.js";
 import * as log from "./log.js";
@@ -51,6 +51,9 @@ import { PromptDraftStore, PromptEntryStore, type PromptRewriter } from "./promp
 import { handlePromptWorkflow } from "./prompt-workflow.js";
 import { handleRecoveryCommand } from "./recovery-control.js";
 import { diagnosticText } from "./redaction.js";
+import { checkRedisHealth, createRedisClient, type RedisEvalClientLike } from "./redis/client.js";
+import { RedisUserRateLimiter } from "./redis/rate-limiter.js";
+import { InMemorySessionLock, RedisSessionLock, type SessionLockProvider } from "./redis/session-lock.js";
 import { assertNoUnconfirmedDockerTasks, type SandboxConfig } from "./sandbox.js";
 import { createSessionRepository } from "./storage/factory.js";
 import type { SessionRepository } from "./storage/session-repository.js";
@@ -85,6 +88,8 @@ export interface RuntimeOptions {
 	mcpManager?: McpManager;
 	sqliteStore?: SqliteControlStore;
 	sessionRepository?: SessionRepository;
+	redisClient?: RedisEvalClientLike;
+	sessionLock?: SessionLockProvider;
 	fauxProvider?: FauxProviderRegistration;
 	modelOverride?: Model<Api>;
 }
@@ -126,6 +131,8 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 	let sqliteStore: SqliteControlStore | undefined = options.sqliteStore;
 	let sessionRepository: SessionRepository | undefined = options.sessionRepository;
 	let ownsSessionRepository = false;
+	let redisClient: RedisEvalClientLike | undefined = options.redisClient;
+	let ownsRedisClient = false;
 	let fauxProvider: FauxProviderRegistration | undefined = options.fauxProvider;
 	let ownsFauxProvider = false;
 	try {
@@ -147,6 +154,10 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 		}
 		if (sessionRepository) {
 			await sessionRepository.init();
+		}
+		if (!redisClient && config.redisUrl) {
+			redisClient = createRedisClient(config.redisUrl);
+			ownsRedisClient = true;
 		}
 		if (!fauxProvider && config.llmMode === "mock") {
 			const fauxApiName = `faux-${process.pid}-${randomUUID().slice(0, 6)}`;
@@ -171,6 +182,11 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 		}
 	} catch (error) {
 		if (ownsFauxProvider) fauxProvider?.unregister();
+		if (ownsRedisClient) {
+			await redisClient?.quit().catch(() => {
+				redisClient?.disconnect?.();
+			});
+		}
 		if (ownsSessionRepository) await sessionRepository?.close().catch(() => {});
 		unregisterAuditSqliteSink(workingDir);
 		if (ownsSqliteStore) sqliteStore?.close();
@@ -178,6 +194,7 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 		throw error;
 	}
 	const instanceOwnerId = `${process.pid}-${randomUUID().slice(0, 8)}`;
+	const resolvedInstanceId = config.instanceId || instanceOwnerId;
 	const metrics = new MetricsRegistry();
 	const scheduler = new GlobalRunScheduler({
 		maxConcurrentRuns: config.maxConcurrentRuns,
@@ -897,6 +914,27 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 	};
 
 	const transport = options.createTransport(handler, inbox);
+	const resolvedLockMode = config.sessionLockMode ?? (redisClient ? "redis" : "memory");
+	const sessionLock: SessionLockProvider | undefined = options.sessionLock
+		? options.sessionLock
+		: sessionRepository
+			? resolvedLockMode === "redis"
+				? (() => {
+						if (!redisClient) {
+							throw new Error("LIGHTCLAW_SESSION_LOCK_MODE=redis 时必须提供 redisClient 或 LIGHTCLAW_REDIS_URL");
+						}
+						return new RedisSessionLock({
+							client: redisClient,
+							ttlMs: config.sessionLockTtlMs,
+							waitTimeoutMs: config.sessionLockWaitMs,
+							ownerPrefix: resolvedInstanceId,
+							onEvent: (result) =>
+								metrics.incCounter("lightclaw_session_lock_acquisitions_total", { mode: "redis", result }),
+						});
+					})()
+				: new InMemorySessionLock({ waitTimeoutMs: config.sessionLockWaitMs })
+			: undefined;
+
 	const sessionService = sessionRepository
 		? new HttpSessionService({
 				config,
@@ -904,6 +942,8 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 				controlDir,
 				repository: sessionRepository,
 				scheduler,
+				sessionLock,
+				releaseRunner: options.releaseRunner ?? releaseRunner,
 				getOrCreateRunner: (channelId) => {
 					const state = getState(channelId);
 					state.inUse++;
@@ -944,11 +984,18 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 			lastSyncedPoolEnqueued = snap.enqueuedTotal;
 		}
 	};
-	const httpRateLimiter = config.httpRateLimitEnabled
-		? new InMemoryUserRateLimiter({
-				capacity: config.httpRateLimitCapacity ?? 20,
-				refillPerSecond: config.httpRateLimitRefillPerSec ?? 5,
-			})
+	const resolvedRateLimitBackend = config.rateLimitBackend ?? (redisClient ? "redis" : "memory");
+	const httpRateLimiter: HttpUserRateLimiter | undefined = config.httpRateLimitEnabled
+		? resolvedRateLimitBackend === "redis" && redisClient
+			? new RedisUserRateLimiter({
+					client: redisClient,
+					capacity: config.httpRateLimitCapacity ?? 20,
+					refillPerSecond: config.httpRateLimitRefillPerSec ?? 5,
+				})
+			: new InMemoryUserRateLimiter({
+					capacity: config.httpRateLimitCapacity ?? 20,
+					refillPerSecond: config.httpRateLimitRefillPerSec ?? 5,
+				})
 		: undefined;
 	const opsServer =
 		config.opsPort !== undefined
@@ -956,33 +1003,48 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 					host: config.opsHost,
 					port: config.opsPort,
 					authToken: config.opsAuthToken,
+					instanceId: config.instanceId,
 					metrics,
 					getHealth: () => ({
 						ok: !stopping,
 						detail: {
 							status: stopping ? "stopping" : "ok",
+							instanceId: resolvedInstanceId,
 							pid: process.pid,
 							ready: runtimeReady,
 						},
 					}),
 					getReady: async () => {
-						const dbHealth = sessionRepository ? await sessionRepository.healthCheck() : undefined;
-						const ready = runtimeReady && !stopping && (dbHealth ? dbHealth.ok : true);
+						const [dbHealth, redisHealth] = await Promise.all([
+							sessionRepository ? sessionRepository.healthCheck() : Promise.resolve(undefined),
+							redisClient ? checkRedisHealth(redisClient) : Promise.resolve(undefined),
+						]);
+						const ready =
+							runtimeReady &&
+							!stopping &&
+							(dbHealth ? dbHealth.ok : true) &&
+							(redisHealth ? redisHealth.ok : true);
 						return {
 							ready,
 							detail: {
 								ready,
 								stopping,
+								instanceId: resolvedInstanceId,
 								platform: transport.connectionStatus?.() ?? "unverified",
 								mcp: mcpManager?.status() ?? [],
 								...(dbHealth ? { db: dbHealth } : {}),
+								...(redisHealth ? { redis: redisHealth } : {}),
 							},
 						};
 					},
 					getStatus: () => ({
+						instanceId: resolvedInstanceId,
 						pid: process.pid,
 						ready: runtimeReady,
 						stopping,
+						sessionLockMode: sessionLock ? (sessionLock.distributed ? "redis" : "memory") : null,
+						rateLimitBackend: httpRateLimiter ? resolvedRateLimitBackend : null,
+						disableRunnerCache: Boolean(config.disableRunnerCache),
 						platform: transport.connectionStatus?.() ?? "unverified",
 						scheduler: scheduler.snapshot(),
 						governor: providerGovernor.snapshot(),
@@ -1066,6 +1128,11 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 			} finally {
 				if (ownsFauxProvider) {
 					fauxProvider?.unregister();
+				}
+				if (ownsRedisClient) {
+					await redisClient?.quit().catch(() => {
+						redisClient?.disconnect?.();
+					});
 				}
 				if (ownsSessionRepository) {
 					await sessionRepository?.close();
@@ -1174,6 +1241,8 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 		sqliteStore,
 		sessionRepository,
 		sessionService,
+		sessionLock,
+		redisClient,
 		scheduler,
 		providerGovernor,
 		metrics,

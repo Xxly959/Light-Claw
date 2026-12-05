@@ -7,6 +7,7 @@ export interface SessionRecord {
 	modelProvider: string;
 	modelId: string;
 	messageCount: number;
+	lastFencingToken: number;
 	totalInputTokens: number;
 	totalOutputTokens: number;
 	totalCostUsd: number;
@@ -55,9 +56,15 @@ export interface AppendMessageInput {
 	outputTokens?: number;
 	costUsd?: number;
 	stopReason?: string;
+	fencingToken?: number;
 }
 
 export const INTERRUPTED_MESSAGE_CONTENT = "[interrupted: previous run terminated before completion]";
+
+export interface InterruptedSessionCandidate {
+	sessionId: string;
+	userId: string;
+}
 
 export interface ReconciledInterruptedSession {
 	sessionId: string;
@@ -67,6 +74,17 @@ export interface ReconciledInterruptedSession {
 	userCreatedAt: string;
 	assistantSeq: number;
 	requestId?: string;
+}
+
+export class StaleFencingTokenError extends Error {
+	constructor(
+		readonly sessionId: string,
+		readonly presentedToken: number,
+		readonly currentToken: number,
+	) {
+		super(`会话 ${sessionId} 写入被拒绝：fencing token 过期（presented=${presentedToken}, current=${currentToken}）`);
+		this.name = "StaleFencingTokenError";
+	}
 }
 
 export interface BeginIdempotencyInput {
@@ -147,6 +165,13 @@ export interface SessionRepository {
 	completeIdempotency(input: CompleteIdempotencyInput): Promise<boolean>;
 	releaseIdempotency(input: ReleaseIdempotencyInput): Promise<boolean>;
 	purgeExpiredIdempotencyKeys(now?: Date): Promise<number>;
+	purgeExpiredAndStaleIdempotencyKeys(now?: Date): Promise<number>;
+	listInterruptedSessionCandidates(): Promise<InterruptedSessionCandidate[]>;
+	reconcileInterruptedSessionById(
+		sessionId: string,
+		userId: string,
+		fencingToken?: number,
+	): Promise<ReconciledInterruptedSession | undefined>;
 	reconcileInterruptedSessions(): Promise<ReconciledInterruptedSession[]>;
 	getPoolMetrics?(): MysqlPoolMetricsSnapshot;
 	healthCheck(): Promise<SessionRepositoryHealth>;

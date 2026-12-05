@@ -7,6 +7,12 @@ import { type AgentRunner, type AgentRunnerOverrides, type AgentRunResult, relea
 import type { GlobalRunScheduler, SchedulerLease } from "../concurrency/scheduler.js";
 import type { LightClawConfig } from "../config.js";
 import type { GoalStore } from "../goals/store.js";
+import {
+	InMemorySessionLock,
+	SessionLockAbortedError,
+	type SessionLockLease,
+	type SessionLockProvider,
+} from "../redis/session-lock.js";
 import type { SandboxConfig } from "../sandbox.js";
 import {
 	type BeginIdempotencyInput,
@@ -19,6 +25,7 @@ import {
 	type RenewIdempotencyLeaseInput,
 	type SessionRecord,
 	type SessionRepository,
+	StaleFencingTokenError,
 } from "../storage/session-repository.js";
 import type { ChannelStore } from "../store.js";
 import type { ChatContext } from "../transport.js";
@@ -126,6 +133,8 @@ export interface HttpSessionServiceOptions {
 		release: () => void;
 	};
 	releaseChannelState(channelId: string): void;
+	releaseRunner?: (channelDir: string) => void;
+	sessionLock?: SessionLockProvider;
 	sandbox?: SandboxConfig;
 	fauxProvider?: FauxProviderRegistration;
 	/** 允许显式测试注入模型；未传且处于 faux 模式时自动使用 fauxProvider.getModel()。 */
@@ -207,12 +216,18 @@ function sleepWithAbort(ms: number, signal: AbortSignal | undefined): Promise<vo
 }
 
 export class HttpSessionService {
-	private readonly sessionQueues = new Map<string, Promise<void>>();
+	private readonly sessionLock: SessionLockProvider;
+	private readonly releaseRunnerFn: (channelDir: string) => void;
+	private readonly lastSessionFencingTokens = new Map<string, number>();
 	private readonly activeAborts = new Map<string, Set<AbortController>>();
 	private lastIdempotencyPurgeAt = 0;
 	private inFlightFauxRuns = 0;
 
-	constructor(private readonly options: HttpSessionServiceOptions) {}
+	constructor(private readonly options: HttpSessionServiceOptions) {
+		this.sessionLock =
+			options.sessionLock ?? new InMemorySessionLock({ waitTimeoutMs: options.config.sessionLockWaitMs });
+		this.releaseRunnerFn = options.releaseRunner ?? releaseRunner;
+	}
 
 	get idempotencyTtlMs(): number {
 		return this.options.config.idempotencyTtlMs ?? 86_400_000;
@@ -306,23 +321,11 @@ export class HttpSessionService {
 		};
 	}
 
-	private serializeSession<T>(sessionId: string, operation: () => Promise<T>): Promise<T> {
-		const prev = this.sessionQueues.get(sessionId) ?? Promise.resolve();
-		const run = prev.then(operation, operation);
-		const tail = run.then(
-			() => {
-				if (this.sessionQueues.get(sessionId) === tail) {
-					this.sessionQueues.delete(sessionId);
-				}
-			},
-			() => {
-				if (this.sessionQueues.get(sessionId) === tail) {
-					this.sessionQueues.delete(sessionId);
-				}
-			},
-		);
-		this.sessionQueues.set(sessionId, tail);
-		return run;
+	private evictLocalRunner(sessionId: string): void {
+		const channelId = httpChannelIdForSession(sessionId);
+		this.options.releaseChannelState(channelId);
+		this.releaseRunnerFn(join(this.options.workingDir, channelId));
+		this.lastSessionFencingTokens.delete(sessionId);
 	}
 
 	private registerAbort(sessionId: string, controller: AbortController): () => void {
@@ -356,212 +359,303 @@ export class HttpSessionService {
 			}
 		}
 		const unregisterAbort = this.registerAbort(input.sessionId, abortController);
+		let sessionLease: SessionLockLease | undefined;
+		let leaseLostError: StaleFencingTokenError | undefined;
+		let streamStarted = false;
 
 		try {
-			return await this.serializeSession(input.sessionId, async () => {
-				if (abortController.signal.aborted) {
-					throw new HttpApiError(409, "CONFLICT", "请求已在排队期间取消");
-				}
-
-				// 1. 推理前先将用户消息落库（与 channel context.jsonl 双写各司其职）
-				const userMessage = await this.options.repository.appendMessage({
+			try {
+				sessionLease = await this.sessionLock.acquire({
 					sessionId: input.sessionId,
-					userId: input.userId,
-					role: "user",
-					content: input.content,
-					requestId: input.requestId,
-					modelId: existing.modelId || undefined,
-				});
-				if (!userMessage) {
-					throw new HttpApiError(404, "SESSION_NOT_FOUND", "会话不存在或无权访问");
-				}
-				const userDto = toMessageDto(userMessage);
-				input.onEvent?.({
-					event: "start",
-					data: {
-						request_id: input.requestId,
-						session_id: input.sessionId,
-						user_message: userDto,
+					signal: abortController.signal,
+					minFencingToken: existing.lastFencingToken,
+					onLeaseLost: () => {
+						const token = sessionLease?.fencingToken ?? 0;
+						leaseLostError = new StaleFencingTokenError(input.sessionId, token, token + 1);
+						abortController.abort();
 					},
 				});
-
-				// 2. 申请全局并发准入并执行 Agent 推理
-				let leasePermit: SchedulerLease | undefined;
-				let streamedText = "";
-				let fallbackText = "";
-				let runResult: AgentRunResult | undefined;
-				let caughtError: unknown;
-				const channelId = httpChannelIdForSession(input.sessionId);
-
-				try {
-					leasePermit = await this.options.scheduler.acquire({
-						channelId,
-						signal: abortController.signal,
-					});
-					const lease = this.options.getOrCreateRunner(channelId);
-					const { runner, store } = lease;
-					const onAbortRun = () => runner.abort();
-					abortController.signal.addEventListener("abort", onAbortRun, { once: true });
-
-					const hasFauxProvider = Boolean(this.options.fauxProvider);
-					if (hasFauxProvider) {
-						this.inFlightFauxRuns += 1;
-						const ttftMs = this.options.config.fauxTtftMs ?? 0;
-						while ((this.options.fauxProvider?.getPendingResponseCount() ?? 0) < this.inFlightFauxRuns) {
-							this.options.fauxProvider?.appendResponses([
-								async (context, streamOptions) => {
-									if (ttftMs > 0) {
-										await sleepWithAbort(ttftMs, streamOptions?.signal);
-									}
-									if (streamOptions?.signal?.aborted) {
-										return fauxAssistantMessage("", {
-											stopReason: "aborted",
-											errorMessage: "Request was aborted",
-										});
-									}
-									const turns = context.messages.filter((msg) => msg.role === "user").length;
-									const userText = extractLastUserText(context.messages);
-									return fauxAssistantMessage(`[faux turn=${turns}] ${userText}`, { stopReason: "stop" });
-								},
-							]);
-						}
-					}
-
-					try {
-						const chatContext: ChatContext = {
-							message: {
-								text: input.content,
-								rawText: input.content,
-								user: input.userId,
-								userName: input.userId,
-								channel: channelId,
-								ts: input.requestId,
-								attachments: [],
-							},
-							channelName: channelId,
-							channels: [{ id: channelId, name: existing.title || channelId }],
-							users: [{ id: input.userId, userName: input.userId, displayName: input.userId }],
-							respond: async (text) => {
-								if (!streamedText && text.trim()) fallbackText = text;
-							},
-							replaceMessage: async (text) => {
-								if (text.trim()) fallbackText = text;
-							},
-							respondInThread: async () => {},
-							setTyping: async () => {},
-							uploadFile: async () => {},
-							setWorking: async () => {},
-							deleteMessage: async () => {},
-							recordToolStep: async (step) => {
-								input.onEvent?.({
-									event: "tool",
-									data: {
-										id: step.id,
-										tool_name: step.toolName,
-										status: step.status,
-										duration_ms: step.durationMs,
-										detail: step.detail,
-									},
-								});
-							},
-							onTextDelta: (delta) => {
-								streamedText += delta;
-								input.onEvent?.({
-									event: "delta",
-									data: { text: delta },
-								});
-							},
-						};
-
-						runResult = await runner.run(chatContext, store);
-					} finally {
-						if (hasFauxProvider) {
-							this.inFlightFauxRuns = Math.max(0, this.inFlightFauxRuns - 1);
-						}
-						abortController.signal.removeEventListener("abort", onAbortRun);
-						lease.release();
-					}
-				} catch (error) {
-					caughtError = error;
-				} finally {
-					leasePermit?.release();
+			} catch (error) {
+				if (error instanceof SessionLockAbortedError) {
+					throw new HttpApiError(409, "CONFLICT", "请求已在排队期间取消");
 				}
+				throw error;
+			}
 
-				const aborted = abortController.signal.aborted || runResult?.stopReason === "aborted";
-				const errored = !aborted && (Boolean(caughtError) || runResult?.stopReason === "error");
-				const finalStopReason = aborted ? "aborted" : errored ? "error" : (runResult?.stopReason ?? "stop");
-				const errText =
-					caughtError instanceof Error
-						? caughtError.message
-						: caughtError !== undefined
-							? String(caughtError)
-							: runResult?.errorMessage;
-				const finalContent =
-					streamedText ||
-					fallbackText ||
-					(aborted ? "[aborted]" : errored ? `错误：${errText || "模型调用失败"}` : "");
+			if (abortController.signal.aborted) {
+				throw new HttpApiError(409, "CONFLICT", "请求已在排队期间取消");
+			}
 
-				// 3. 无论成功、失败还是中断，都在结束后落库助手消息并累加 token/cost
-				const assistantMessage = await this.options.repository.appendMessage({
-					sessionId: input.sessionId,
-					userId: input.userId,
-					role: "assistant",
-					content: finalContent,
-					requestId: input.requestId,
-					modelId: existing.modelId || undefined,
-					inputTokens: runResult?.inputTokens ?? 0,
-					outputTokens: runResult?.outputTokens ?? 0,
-					costUsd: runResult?.cost ?? 0,
-					stopReason: finalStopReason,
-				});
-				if (!assistantMessage) {
-					throw new HttpApiError(404, "SESSION_NOT_FOUND", "会话已被删除");
-				}
-				const assistantDto = toMessageDto(assistantMessage);
+			const freshSession = await this.options.repository.getSessionForUser(input.sessionId, input.userId);
+			if (!freshSession) {
+				throw new HttpApiError(404, "SESSION_NOT_FOUND", "会话不存在或无权访问");
+			}
 
-				if (aborted) {
-					input.onEvent?.({
-						event: "error",
-						data: {
-							code: "CONFLICT",
-							message: "请求已中断",
-							stop_reason: "aborted",
-							assistant_message: assistantDto,
-						},
-					});
-					throw new HttpApiError(409, "CONFLICT", "请求已中断", { assistant_message: assistantDto });
-				}
+			// 跨实例缓存一致性：对比本地上次持锁 fencing token 与数据库状态；
+			// 若发现已被其他实例推进（或开启 disableRunnerCache），先驱逐本地 runner 再从共享 context.jsonl 重载。
+			const localToken = this.lastSessionFencingTokens.get(input.sessionId);
+			const runnerStale =
+				this.options.config.disableRunnerCache === true ||
+				(localToken !== undefined &&
+					(freshSession.lastFencingToken !== localToken ||
+						(sessionLease.fencingToken !== undefined && sessionLease.fencingToken > localToken + 1)));
+			if (runnerStale) {
+				this.evictLocalRunner(input.sessionId);
+			}
 
-				if (errored) {
-					const message = errText || "上游模型调用失败";
-					input.onEvent?.({
-						event: "error",
-						data: {
-							code: "UPSTREAM_UNAVAILABLE",
-							message,
-							stop_reason: "error",
-							assistant_message: assistantDto,
-						},
-					});
-					throw new HttpApiError(503, "UPSTREAM_UNAVAILABLE", message, {
-						user_message: userDto,
-						assistant_message: assistantDto,
-					});
-				}
+			await sessionLease.assertValid();
 
-				const donePayload: SendSessionMessageResult = {
+			// 1. 推理前先将用户消息落库（与 channel context.jsonl 双写各司其职）
+			const userMessage = await this.options.repository.appendMessage({
+				sessionId: input.sessionId,
+				userId: input.userId,
+				role: "user",
+				content: input.content,
+				requestId: input.requestId,
+				modelId: freshSession.modelId || undefined,
+				fencingToken: sessionLease.fencingToken,
+			});
+			if (!userMessage) {
+				throw new HttpApiError(404, "SESSION_NOT_FOUND", "会话不存在或无权访问");
+			}
+			const userDto = toMessageDto(userMessage);
+			input.onEvent?.({
+				event: "start",
+				data: {
+					request_id: input.requestId,
 					session_id: input.sessionId,
 					user_message: userDto,
-					assistant_message: assistantDto,
-				};
-				await input.onBeforeDone?.(donePayload);
-				input.onEvent?.({
-					event: "done",
-					data: donePayload,
-				});
-				return donePayload;
+				},
 			});
+			streamStarted = true;
+
+			// 2. 申请全局并发准入并执行 Agent 推理
+			let leasePermit: SchedulerLease | undefined;
+			let streamedText = "";
+			let fallbackText = "";
+			let runResult: AgentRunResult | undefined;
+			let caughtError: unknown;
+			const channelId = httpChannelIdForSession(input.sessionId);
+
+			try {
+				leasePermit = await this.options.scheduler.acquire({
+					channelId,
+					signal: abortController.signal,
+				});
+				await sessionLease.assertValid();
+				const lease = this.options.getOrCreateRunner(channelId);
+				const { runner, store } = lease;
+				const onAbortRun = () => runner.abort();
+				abortController.signal.addEventListener("abort", onAbortRun, { once: true });
+
+				const hasFauxProvider = Boolean(this.options.fauxProvider);
+				if (hasFauxProvider) {
+					this.inFlightFauxRuns += 1;
+					const ttftMs = this.options.config.fauxTtftMs ?? 0;
+					while ((this.options.fauxProvider?.getPendingResponseCount() ?? 0) < this.inFlightFauxRuns) {
+						this.options.fauxProvider?.appendResponses([
+							async (context, streamOptions) => {
+								if (ttftMs > 0) {
+									await sleepWithAbort(ttftMs, streamOptions?.signal);
+								}
+								if (streamOptions?.signal?.aborted) {
+									return fauxAssistantMessage("", {
+										stopReason: "aborted",
+										errorMessage: "Request was aborted",
+									});
+								}
+								const turns = context.messages.filter((msg) => msg.role === "user").length;
+								const userText = extractLastUserText(context.messages);
+								return fauxAssistantMessage(`[faux turn=${turns}] ${userText}`, { stopReason: "stop" });
+							},
+						]);
+					}
+				}
+
+				try {
+					const chatContext: ChatContext = {
+						message: {
+							text: input.content,
+							rawText: input.content,
+							user: input.userId,
+							userName: input.userId,
+							channel: channelId,
+							ts: input.requestId,
+							attachments: [],
+						},
+						channelName: channelId,
+						channels: [{ id: channelId, name: freshSession.title || channelId }],
+						users: [{ id: input.userId, userName: input.userId, displayName: input.userId }],
+						respond: async (text) => {
+							if (!streamedText && text.trim()) fallbackText = text;
+						},
+						replaceMessage: async (text) => {
+							if (text.trim()) fallbackText = text;
+						},
+						respondInThread: async () => {},
+						setTyping: async () => {},
+						uploadFile: async () => {},
+						setWorking: async () => {},
+						deleteMessage: async () => {},
+						recordToolStep: async (step) => {
+							input.onEvent?.({
+								event: "tool",
+								data: {
+									id: step.id,
+									tool_name: step.toolName,
+									status: step.status,
+									duration_ms: step.durationMs,
+									detail: step.detail,
+								},
+							});
+						},
+						onTextDelta: (delta) => {
+							streamedText += delta;
+							input.onEvent?.({
+								event: "delta",
+								data: { text: delta },
+							});
+						},
+					};
+
+					runResult = await runner.run(chatContext, store);
+				} finally {
+					if (hasFauxProvider) {
+						this.inFlightFauxRuns = Math.max(0, this.inFlightFauxRuns - 1);
+					}
+					abortController.signal.removeEventListener("abort", onAbortRun);
+					lease.release();
+					if (this.options.config.disableRunnerCache) {
+						this.evictLocalRunner(input.sessionId);
+					}
+				}
+			} catch (error) {
+				caughtError = error;
+			} finally {
+				leasePermit?.release();
+			}
+
+			if (leaseLostError || sessionLease.lost || caughtError instanceof StaleFencingTokenError) {
+				const tokenErr =
+					caughtError instanceof StaleFencingTokenError
+						? caughtError
+						: (leaseLostError ??
+							new StaleFencingTokenError(
+								input.sessionId,
+								sessionLease.fencingToken ?? 0,
+								(sessionLease.fencingToken ?? 0) + 1,
+							));
+				input.onEvent?.({
+					event: "error",
+					data: {
+						code: "CONFLICT",
+						message: tokenErr.message,
+						stop_reason: "aborted",
+					},
+				});
+				throw new HttpApiError(409, "CONFLICT", tokenErr.message, {
+					reason: "stale_fencing_token",
+					streamed_error_emitted: true,
+				});
+			}
+
+			await sessionLease.assertValid();
+
+			const aborted = abortController.signal.aborted || runResult?.stopReason === "aborted";
+			const errored = !aborted && (Boolean(caughtError) || runResult?.stopReason === "error");
+			const finalStopReason = aborted ? "aborted" : errored ? "error" : (runResult?.stopReason ?? "stop");
+			const errText =
+				caughtError instanceof Error
+					? caughtError.message
+					: caughtError !== undefined
+						? String(caughtError)
+						: runResult?.errorMessage;
+			const finalContent =
+				streamedText ||
+				fallbackText ||
+				(aborted ? "[aborted]" : errored ? `错误：${errText || "模型调用失败"}` : "");
+
+			// 3. 无论成功、失败还是中断，都在结束后落库助手消息并校验 fencing token
+			const assistantMessage = await this.options.repository.appendMessage({
+				sessionId: input.sessionId,
+				userId: input.userId,
+				role: "assistant",
+				content: finalContent,
+				requestId: input.requestId,
+				modelId: freshSession.modelId || undefined,
+				inputTokens: runResult?.inputTokens ?? 0,
+				outputTokens: runResult?.outputTokens ?? 0,
+				costUsd: runResult?.cost ?? 0,
+				stopReason: finalStopReason,
+				fencingToken: sessionLease.fencingToken,
+			});
+			if (!assistantMessage) {
+				throw new HttpApiError(404, "SESSION_NOT_FOUND", "会话已被删除");
+			}
+			if (sessionLease.fencingToken !== undefined && !this.options.config.disableRunnerCache) {
+				this.lastSessionFencingTokens.set(input.sessionId, sessionLease.fencingToken);
+			}
+			const assistantDto = toMessageDto(assistantMessage);
+
+			if (aborted) {
+				input.onEvent?.({
+					event: "error",
+					data: {
+						code: "CONFLICT",
+						message: "请求已中断",
+						stop_reason: "aborted",
+						assistant_message: assistantDto,
+					},
+				});
+				throw new HttpApiError(409, "CONFLICT", "请求已中断", { assistant_message: assistantDto });
+			}
+
+			if (errored) {
+				const message = errText || "上游模型调用失败";
+				input.onEvent?.({
+					event: "error",
+					data: {
+						code: "UPSTREAM_UNAVAILABLE",
+						message,
+						stop_reason: "error",
+						assistant_message: assistantDto,
+					},
+				});
+				throw new HttpApiError(503, "UPSTREAM_UNAVAILABLE", message, {
+					user_message: userDto,
+					assistant_message: assistantDto,
+				});
+			}
+
+			const donePayload: SendSessionMessageResult = {
+				session_id: input.sessionId,
+				user_message: userDto,
+				assistant_message: assistantDto,
+			};
+			await input.onBeforeDone?.(donePayload);
+			input.onEvent?.({
+				event: "done",
+				data: donePayload,
+			});
+			return donePayload;
+		} catch (error) {
+			if (streamStarted && error instanceof StaleFencingTokenError) {
+				input.onEvent?.({
+					event: "error",
+					data: {
+						code: "CONFLICT",
+						message: error.message,
+						stop_reason: "aborted",
+					},
+				});
+				throw new HttpApiError(409, "CONFLICT", error.message, {
+					reason: "stale_fencing_token",
+					streamed_error_emitted: true,
+				});
+			}
+			throw error;
 		} finally {
+			await sessionLease?.release().catch(() => {});
 			if (input.signal) {
 				input.signal.removeEventListener("abort", onExternalAbort);
 			}
@@ -579,21 +673,23 @@ export class HttpSessionService {
 				controller.abort();
 			}
 		}
-		const pending = this.sessionQueues.get(sessionId);
-		if (pending) {
-			await Promise.allSettled([pending]);
-		}
 
-		const channelId = httpChannelIdForSession(sessionId);
-		this.options.releaseChannelState(channelId);
-		releaseRunner(join(this.options.workingDir, channelId));
-
-		const deleted = await this.options.repository.deleteSessionForUser(sessionId, userId);
-		if (deleted) {
-			rmSync(join(this.options.workingDir, channelId), { recursive: true, force: true });
-			rmSync(join(this.options.controlDir, channelId), { recursive: true, force: true });
+		const lease = await this.sessionLock.acquire({
+			sessionId,
+			minFencingToken: existing.lastFencingToken,
+		});
+		try {
+			this.evictLocalRunner(sessionId);
+			const deleted = await this.options.repository.deleteSessionForUser(sessionId, userId);
+			if (deleted) {
+				const channelId = httpChannelIdForSession(sessionId);
+				rmSync(join(this.options.workingDir, channelId), { recursive: true, force: true });
+				rmSync(join(this.options.controlDir, channelId), { recursive: true, force: true });
+			}
+			return deleted;
+		} finally {
+			await lease.release().catch(() => {});
 		}
-		return deleted;
 	}
 
 	abortAll(): void {
@@ -604,49 +700,82 @@ export class HttpSessionService {
 		}
 	}
 
+	private syncContextAfterInterruptedReconcile(item: ReconciledInterruptedSession): void {
+		const channelDir = join(this.options.workingDir, httpChannelIdForSession(item.sessionId));
+		mkdirSync(channelDir, { recursive: true });
+		const contextFile = join(channelDir, "context.jsonl");
+		const sessionManager = SessionManager.open(contextFile, channelDir);
+		const loaded = sessionManager.buildSessionContext();
+		const last = loaded.messages[loaded.messages.length - 1];
+		// 首轮在助手消息到来前崩溃时 SessionManager 尚未建文件，需补齐 user + interrupted assistant 才能触发落盘。
+		if (loaded.messages.length === 0) {
+			const parsedTime = Date.parse(item.userCreatedAt);
+			sessionManager.appendMessage({
+				role: "user",
+				content: item.userContent,
+				timestamp: Number.isFinite(parsedTime) ? parsedTime : Date.now(),
+			});
+		}
+		if (loaded.messages.length === 0 || last?.role === "user") {
+			sessionManager.appendMessage({
+				role: "assistant",
+				content: [{ type: "text", text: INTERRUPTED_MESSAGE_CONTENT }],
+				api: "lightclaw-recovery",
+				provider: "system",
+				model: "recovery",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "aborted",
+				errorMessage: "interrupted by unexpected process exit",
+				timestamp: Date.now(),
+			});
+		}
+	}
+
 	/**
 	 * 启动崩溃核对：为残留的悬空 user 消息补写 stop_reason="interrupted" 助手记录，
-	 * 并同步对齐通道 context.jsonl（兼容首轮未落盘与后续轮末尾停留在 user 两种崩溃窗口）。
+	 * 并同步对齐通道 context.jsonl；分布式锁模式下按会话非阻塞抢锁后逐个核对，跳过他实例运行中的会话。
 	 */
 	async reconcileInterruptedSessions(): Promise<ReconciledInterruptedSession[]> {
-		const reconciled = await this.options.repository.reconcileInterruptedSessions();
-		for (const item of reconciled) {
-			const channelDir = join(this.options.workingDir, httpChannelIdForSession(item.sessionId));
-			mkdirSync(channelDir, { recursive: true });
-			const contextFile = join(channelDir, "context.jsonl");
-			const sessionManager = SessionManager.open(contextFile, channelDir);
-			const loaded = sessionManager.buildSessionContext();
-			const last = loaded.messages[loaded.messages.length - 1];
-			// 首轮在助手消息到来前崩溃时 SessionManager 尚未建文件，需补齐 user + interrupted assistant 才能触发落盘。
-			if (loaded.messages.length === 0) {
-				const parsedTime = Date.parse(item.userCreatedAt);
-				sessionManager.appendMessage({
-					role: "user",
-					content: item.userContent,
-					timestamp: Number.isFinite(parsedTime) ? parsedTime : Date.now(),
-				});
+		if (!this.sessionLock.distributed) {
+			const reconciled = await this.options.repository.reconcileInterruptedSessions();
+			for (const item of reconciled) {
+				this.syncContextAfterInterruptedReconcile(item);
 			}
-			if (loaded.messages.length === 0 || last?.role === "user") {
-				sessionManager.appendMessage({
-					role: "assistant",
-					content: [{ type: "text", text: INTERRUPTED_MESSAGE_CONTENT }],
-					api: "lightclaw-recovery",
-					provider: "system",
-					model: "recovery",
-					usage: {
-						input: 0,
-						output: 0,
-						cacheRead: 0,
-						cacheWrite: 0,
-						totalTokens: 0,
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-					},
-					stopReason: "aborted",
-					errorMessage: "interrupted by unexpected process exit",
-					timestamp: Date.now(),
-				});
+			return reconciled;
+		}
+
+		const candidates = await this.options.repository.listInterruptedSessionCandidates();
+		const reconciled: ReconciledInterruptedSession[] = [];
+		for (const candidate of candidates) {
+			let lease: SessionLockLease | undefined;
+			try {
+				lease = await this.sessionLock.tryAcquire({ sessionId: candidate.sessionId });
+			} catch {
+				lease = undefined;
+			}
+			if (!lease) continue;
+			try {
+				const item = await this.options.repository.reconcileInterruptedSessionById(
+					candidate.sessionId,
+					candidate.userId,
+					lease.fencingToken,
+				);
+				if (item) {
+					this.syncContextAfterInterruptedReconcile(item);
+					reconciled.push(item);
+				}
+			} finally {
+				await lease.release().catch(() => {});
 			}
 		}
+		await this.options.repository.purgeExpiredAndStaleIdempotencyKeys();
 		return reconciled;
 	}
 }

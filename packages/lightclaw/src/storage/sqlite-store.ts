@@ -18,6 +18,7 @@ import {
 	encodeMessageCursor,
 	encodeSessionCursor,
 	INTERRUPTED_MESSAGE_CONTENT,
+	type InterruptedSessionCandidate,
 	type MessageRecord,
 	type MessageRole,
 	normalizePageLimit,
@@ -27,6 +28,7 @@ import {
 	type SessionRecord,
 	type SessionRepository,
 	type SessionRepositoryHealth,
+	StaleFencingTokenError,
 } from "./session-repository.js";
 
 export interface StoredToolAuditInput {
@@ -325,6 +327,12 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
 );
 CREATE INDEX IF NOT EXISTS idx_idempotency_expires ON idempotency_keys (expires_at);
 CREATE INDEX IF NOT EXISTS idx_idempotency_status_lease ON idempotency_keys (status, lease_expires_at);
+`,
+	},
+	{
+		version: 4,
+		sql: `
+ALTER TABLE sessions ADD COLUMN last_fencing_token INTEGER NOT NULL DEFAULT 0;
 `,
 	},
 ];
@@ -880,6 +888,7 @@ export class SqliteControlStore {
 			modelProvider: asString(row.model_provider),
 			modelId: asString(row.model_id),
 			messageCount: asNumber(row.message_count),
+			lastFencingToken: asNumber(row.last_fencing_token),
 			totalInputTokens: asNumber(row.total_input_tokens),
 			totalOutputTokens: asNumber(row.total_output_tokens),
 			totalCostUsd: Number(asNumber(row.total_cost_usd).toFixed(6)),
@@ -923,9 +932,9 @@ export class SqliteControlStore {
 			.prepare(
 				`INSERT INTO sessions (
 					id, user_id, title, model_provider, model_id,
-					message_count, total_input_tokens, total_output_tokens, total_cost_usd,
+					message_count, last_fencing_token, total_input_tokens, total_output_tokens, total_cost_usd,
 					created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)`,
+				) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?, ?)`,
 			)
 			.run(id, input.userId, title, modelProvider, modelId, now, now);
 		return {
@@ -935,6 +944,7 @@ export class SqliteControlStore {
 			modelProvider,
 			modelId,
 			messageCount: 0,
+			lastFencingToken: 0,
 			totalInputTokens: 0,
 			totalOutputTokens: 0,
 			totalCostUsd: 0,
@@ -948,7 +958,7 @@ export class SqliteControlStore {
 		const row = this.db
 			.prepare(
 				`SELECT id, user_id, title, model_provider, model_id,
-					message_count, total_input_tokens, total_output_tokens, total_cost_usd,
+					message_count, last_fencing_token, total_input_tokens, total_output_tokens, total_cost_usd,
 					created_at, updated_at
 				FROM sessions
 				WHERE id = ? AND user_id = ?
@@ -968,7 +978,7 @@ export class SqliteControlStore {
 			? (this.db
 					.prepare(
 						`SELECT id, user_id, title, model_provider, model_id,
-							message_count, total_input_tokens, total_output_tokens, total_cost_usd,
+							message_count, last_fencing_token, total_input_tokens, total_output_tokens, total_cost_usd,
 							created_at, updated_at
 						FROM sessions
 						WHERE user_id = ? AND (updated_at < ? OR (updated_at = ? AND id < ?))
@@ -981,7 +991,7 @@ export class SqliteControlStore {
 			: (this.db
 					.prepare(
 						`SELECT id, user_id, title, model_provider, model_id,
-							message_count, total_input_tokens, total_output_tokens, total_cost_usd,
+							message_count, last_fencing_token, total_input_tokens, total_output_tokens, total_cost_usd,
 							created_at, updated_at
 						FROM sessions
 						WHERE user_id = ?
@@ -1012,11 +1022,18 @@ export class SqliteControlStore {
 		this.db.exec("BEGIN IMMEDIATE;");
 		try {
 			const sessionRow = this.db
-				.prepare("SELECT id, message_count FROM sessions WHERE id = ? AND user_id = ? LIMIT 1")
-				.get(input.sessionId, input.userId) as { id?: string; message_count?: number } | undefined;
+				.prepare("SELECT id, message_count, last_fencing_token FROM sessions WHERE id = ? AND user_id = ? LIMIT 1")
+				.get(input.sessionId, input.userId) as
+				| { id?: string; message_count?: number; last_fencing_token?: number }
+				| undefined;
 			if (!sessionRow) {
 				this.db.exec("ROLLBACK;");
 				return undefined;
+			}
+			const currentFencingToken = asNumber(sessionRow.last_fencing_token);
+			if (input.fencingToken !== undefined && input.fencingToken < currentFencingToken) {
+				this.db.exec("ROLLBACK;");
+				throw new StaleFencingTokenError(input.sessionId, input.fencingToken, currentFencingToken);
 			}
 			const nextSeq = asNumber(sessionRow.message_count) + 1;
 			const insertResult = this.db
@@ -1046,13 +1063,23 @@ export class SqliteControlStore {
 				.prepare(
 					`UPDATE sessions
 					SET message_count = ?,
+						last_fencing_token = MAX(last_fencing_token, ?),
 						total_input_tokens = total_input_tokens + ?,
 						total_output_tokens = total_output_tokens + ?,
 						total_cost_usd = total_cost_usd + ?,
 						updated_at = ?
 					WHERE id = ? AND user_id = ?`,
 				)
-				.run(nextSeq, inputTokens, outputTokens, costUsd, now, input.sessionId, input.userId);
+				.run(
+					nextSeq,
+					input.fencingToken ?? 0,
+					inputTokens,
+					outputTokens,
+					costUsd,
+					now,
+					input.sessionId,
+					input.userId,
+				);
 
 			this.db.exec("COMMIT;");
 			return {
@@ -1132,85 +1159,120 @@ export class SqliteControlStore {
 		return result.changes === 1;
 	}
 
-	reconcileInterruptedSessions(): ReconciledInterruptedSession[] {
+	listInterruptedSessionCandidates(): InterruptedSessionCandidate[] {
+		this.assertOpen();
+		const rows = this.db
+			.prepare(
+				`SELECT s.id AS session_id, s.user_id
+				FROM sessions s
+				INNER JOIN messages m
+					ON m.session_id = s.id AND m.seq = s.message_count
+				WHERE s.message_count > 0 AND m.role = 'user'`,
+			)
+			.all() as Array<Record<string, unknown>>;
+		return rows
+			.map((row) => ({ sessionId: asString(row.session_id), userId: asString(row.user_id) }))
+			.filter((row) => row.sessionId.length > 0 && row.userId.length > 0);
+	}
+
+	reconcileInterruptedSessionById(
+		sessionId: string,
+		userId: string,
+		fencingToken?: number,
+	): ReconciledInterruptedSession | undefined {
 		this.assertOpen();
 		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
 		const now = new Date().toISOString();
-		const reconciled: ReconciledInterruptedSession[] = [];
 
 		this.db.exec("BEGIN IMMEDIATE;");
 		try {
-			const danglingRows = this.db
+			const sessionRow = this.db
+				.prepare("SELECT id, message_count, last_fencing_token FROM sessions WHERE id = ? AND user_id = ? LIMIT 1")
+				.get(sessionId, userId) as { id?: string; message_count?: number; last_fencing_token?: number } | undefined;
+			if (!sessionRow) {
+				this.db.exec("ROLLBACK;");
+				return undefined;
+			}
+			const currentCount = asNumber(sessionRow.message_count);
+			if (currentCount <= 0) {
+				this.db.exec("ROLLBACK;");
+				return undefined;
+			}
+			const currentFencingToken = asNumber(sessionRow.last_fencing_token);
+			if (fencingToken !== undefined && fencingToken < currentFencingToken) {
+				this.db.exec("ROLLBACK;");
+				throw new StaleFencingTokenError(sessionId, fencingToken, currentFencingToken);
+			}
+			const lastRow = this.db
 				.prepare(
-					`SELECT s.id AS session_id, s.user_id, s.message_count,
-						m.seq AS user_seq, m.content AS user_content, m.created_at AS user_created_at,
-						m.request_id, m.model_id
-					FROM sessions s
-					INNER JOIN messages m
-						ON m.session_id = s.id AND m.seq = s.message_count
-					WHERE s.message_count > 0 AND m.role = 'user'`,
+					"SELECT seq, role, content, created_at, request_id, model_id FROM messages WHERE session_id = ? AND seq = ? LIMIT 1",
 				)
-				.all() as Array<Record<string, unknown>>;
-
-			const insertStmt = this.db.prepare(
-				`INSERT INTO messages (
-					session_id, user_id, seq, role, content,
-					request_id, model_id, input_tokens, output_tokens, cost_usd,
-					stop_reason, created_at
-				) VALUES (?, ?, ?, 'assistant', ?, ?, ?, 0, 0, 0, 'interrupted', ?)`,
-			);
-			const updateSessionStmt = this.db.prepare(
-				"UPDATE sessions SET message_count = ?, updated_at = ? WHERE id = ? AND user_id = ?",
-			);
-			const deleteInProgressIdempotencyStmt = this.db.prepare(
-				"DELETE FROM idempotency_keys WHERE session_id = ? AND status = 'in_progress'",
-			);
-
-			for (const row of danglingRows) {
-				const sessionId = asString(row.session_id);
-				const userId = asString(row.user_id);
-				const userSeq = asNumber(row.user_seq);
-				const userContent = asString(row.user_content);
-				const userCreatedAt = asString(row.user_created_at);
-				const assistantSeq = userSeq + 1;
-				const requestId = asOptionalString(row.request_id);
-				const modelId = asOptionalString(row.model_id);
-				insertStmt.run(
-					sessionId,
-					userId,
-					assistantSeq,
-					INTERRUPTED_MESSAGE_CONTENT,
-					requestId ?? null,
-					modelId ?? null,
-					now,
-				);
-				updateSessionStmt.run(assistantSeq, now, sessionId, userId);
-				deleteInProgressIdempotencyStmt.run(sessionId);
-				reconciled.push({
-					sessionId,
-					userId,
-					userSeq,
-					userContent,
-					userCreatedAt,
-					assistantSeq,
-					...(requestId ? { requestId } : {}),
-				});
+				.get(sessionId, currentCount) as Record<string, unknown> | undefined;
+			if (!lastRow || asString(lastRow.role) !== "user") {
+				this.db.exec("ROLLBACK;");
+				return undefined;
 			}
 
-			// 启动核对同步清理已过期与租约超时的 in_progress 幂等记录，保持与中断补偿语义一致。
-			this.db.prepare("DELETE FROM idempotency_keys WHERE expires_at <= ?").run(now);
+			const assistantSeq = currentCount + 1;
+			const userContent = asString(lastRow.content);
+			const userCreatedAt = asString(lastRow.created_at);
+			const requestId = asOptionalString(lastRow.request_id);
+			const modelId = asOptionalString(lastRow.model_id);
 			this.db
-				.prepare("DELETE FROM idempotency_keys WHERE status = 'in_progress' AND lease_expires_at <= ?")
-				.run(now);
-
+				.prepare(
+					`INSERT INTO messages (
+						session_id, user_id, seq, role, content,
+						request_id, model_id, input_tokens, output_tokens, cost_usd,
+						stop_reason, created_at
+					) VALUES (?, ?, ?, 'assistant', ?, ?, ?, 0, 0, 0, 'interrupted', ?)`,
+				)
+				.run(sessionId, userId, assistantSeq, INTERRUPTED_MESSAGE_CONTENT, requestId ?? null, modelId ?? null, now);
+			this.db
+				.prepare(
+					"UPDATE sessions SET message_count = ?, last_fencing_token = MAX(last_fencing_token, ?), updated_at = ? WHERE id = ? AND user_id = ?",
+				)
+				.run(assistantSeq, fencingToken ?? 0, now, sessionId, userId);
+			this.db.prepare("DELETE FROM idempotency_keys WHERE session_id = ? AND status = 'in_progress'").run(sessionId);
 			this.db.exec("COMMIT;");
-			return reconciled;
+			return {
+				sessionId,
+				userId,
+				userSeq: currentCount,
+				userContent,
+				userCreatedAt,
+				assistantSeq,
+				...(requestId ? { requestId } : {}),
+			};
 		} catch (error) {
 			try {
 				this.db.exec("ROLLBACK;");
 			} catch {}
 			throw error;
 		}
+	}
+
+	purgeExpiredAndStaleIdempotencyKeys(now: Date = new Date()): number {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		const nowIso = now.toISOString();
+		const r1 = this.db.prepare("DELETE FROM idempotency_keys WHERE expires_at <= ?").run(nowIso);
+		const r2 = this.db
+			.prepare("DELETE FROM idempotency_keys WHERE status = 'in_progress' AND lease_expires_at <= ?")
+			.run(nowIso);
+		return Number(r1.changes) + Number(r2.changes);
+	}
+
+	reconcileInterruptedSessions(): ReconciledInterruptedSession[] {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		const reconciled: ReconciledInterruptedSession[] = [];
+		for (const candidate of this.listInterruptedSessionCandidates()) {
+			const item = this.reconcileInterruptedSessionById(candidate.sessionId, candidate.userId);
+			if (item) reconciled.push(item);
+		}
+		// 启动核对同步清理已过期与租约超时的 in_progress 幂等记录，保持与中断补偿语义一致。
+		this.purgeExpiredAndStaleIdempotencyKeys();
+		return reconciled;
 	}
 
 	beginIdempotency(input: BeginIdempotencyInput): BeginIdempotencyResult {
@@ -1479,6 +1541,22 @@ export class SqliteSessionRepository implements SessionRepository {
 
 	async purgeExpiredIdempotencyKeys(now?: Date): Promise<number> {
 		return this.store.purgeExpiredIdempotencyKeys(now);
+	}
+
+	async purgeExpiredAndStaleIdempotencyKeys(now?: Date): Promise<number> {
+		return this.store.purgeExpiredAndStaleIdempotencyKeys(now);
+	}
+
+	async listInterruptedSessionCandidates(): Promise<InterruptedSessionCandidate[]> {
+		return this.store.listInterruptedSessionCandidates();
+	}
+
+	async reconcileInterruptedSessionById(
+		sessionId: string,
+		userId: string,
+		fencingToken?: number,
+	): Promise<ReconciledInterruptedSession | undefined> {
+		return this.store.reconcileInterruptedSessionById(sessionId, userId, fencingToken);
 	}
 
 	async reconcileInterruptedSessions(): Promise<ReconciledInterruptedSession[]> {

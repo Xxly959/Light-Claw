@@ -25,6 +25,12 @@ export {
 	toErrorResponse,
 } from "./http/protocol.js";
 export {
+	type HttpRateLimitDecision,
+	type HttpUserRateLimiter,
+	InMemoryUserRateLimiter,
+	type InMemoryUserRateLimiterOptions,
+} from "./http/rate-limit.js";
+export {
 	type CreateSessionBody,
 	CreateSessionBodySchema,
 	type SendMessageBody,
@@ -48,6 +54,32 @@ export { createMcpManager } from "./mcp/manager.js";
 export type { McpServerConfig, McpServerSnapshot } from "./mcp/types.js";
 export { MetricsRegistry } from "./ops/metrics.js";
 export { OpsHttpServer, type OpsServerOptions } from "./ops/server.js";
+export {
+	checkRedisHealth,
+	createRedisClient,
+	type RedisEvalClientLike,
+	type RedisHealthSnapshot,
+} from "./redis/client.js";
+export {
+	REDIS_TOKEN_BUCKET_SCRIPT,
+	RedisUserRateLimiter,
+	type RedisUserRateLimiterOptions,
+} from "./redis/rate-limiter.js";
+export {
+	InMemorySessionLock,
+	REDIS_SESSION_LOCK_ACQUIRE_SCRIPT,
+	REDIS_SESSION_LOCK_RELEASE_SCRIPT,
+	REDIS_SESSION_LOCK_RENEW_SCRIPT,
+	RedisSessionLock,
+	type RedisSessionLockOptions,
+	SessionLockAbortedError,
+	type SessionLockAcquireOptions,
+	type SessionLockEvent,
+	type SessionLockLease,
+	type SessionLockProvider,
+	SessionLockTimeoutError,
+	SessionLockUnavailableError,
+} from "./redis/session-lock.js";
 export type { RuntimeOptions } from "./runtime.js";
 export { createLightClawRuntime } from "./runtime.js";
 export {
@@ -67,6 +99,7 @@ export {
 	type CreateSessionInput,
 	type CursorPage,
 	INTERRUPTED_MESSAGE_CONTENT,
+	type InterruptedSessionCandidate,
 	InvalidCursorError,
 	type MessageRecord,
 	type MessageRole,
@@ -74,6 +107,7 @@ export {
 	type SessionRecord,
 	type SessionRepository,
 	type SessionRepositoryHealth,
+	StaleFencingTokenError,
 } from "./storage/session-repository.js";
 export { SqliteControlStore, SqliteSessionRepository, type SqliteStoreStats } from "./storage/sqlite-store.js";
 export type { Attachment, ChannelStoreConfig, LoggedMessage } from "./store.js";
