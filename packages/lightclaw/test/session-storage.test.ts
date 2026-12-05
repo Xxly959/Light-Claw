@@ -227,6 +227,9 @@ function createFakeMysqlPool(
 		messageListRows?: Array<Record<string, unknown>>;
 		danglingCandidates?: Array<{ session_id: string; user_id: string }>;
 		lastMessageRow?: Array<Record<string, unknown>>;
+		runRow?: Array<Record<string, unknown>>;
+		lockedRunRow?: Array<Record<string, unknown>>;
+		runEventRows?: Array<Record<string, unknown>>;
 		affectedRows?: number;
 		pingError?: Error;
 		throwOnInsert?: boolean;
@@ -254,11 +257,26 @@ function createFakeMysqlPool(
 		if (normalized.startsWith("SELECT s.id AS session_id, s.user_id FROM sessions s INNER JOIN messages m")) {
 			return [options.danglingCandidates ?? [], []];
 		}
+		if (normalized.startsWith("SELECT last_event_id FROM session_runs WHERE id = ? FOR UPDATE")) {
+			return [options.lockedRunRow ?? [], []];
+		}
+		if (normalized.includes("FROM session_runs WHERE id = ? FOR UPDATE")) {
+			return [options.lockedRunRow ?? [], []];
+		}
+		if (normalized.includes("FROM session_runs WHERE id = ? AND user_id = ?")) {
+			return [options.runRow ?? [], []];
+		}
+		if (normalized.includes("FROM session_run_events WHERE run_id = ?")) {
+			return [options.runEventRows ?? [], []];
+		}
 		if (normalized.includes("FOR UPDATE")) {
 			return [options.lockedSessionRow ?? [], []];
 		}
 		if (normalized.startsWith("SELECT seq, role, content, created_at")) {
 			return [options.lastMessageRow ?? [], []];
+		}
+		if (normalized.startsWith("INSERT INTO session_run_events")) {
+			return [{ insertId: 7, affectedRows: 1 }, []];
 		}
 		if (normalized.startsWith("INSERT INTO messages")) {
 			if (options.throwOnInsert) throw new Error("simulated insert failure");
@@ -899,5 +917,41 @@ describe("SessionRepository 幂等键生命周期、租约接管与 TTL 清理",
 		expect(fakeStale.ops.map((o) => o.op)).toContain("rollback");
 		expect(fakeStale.ops.map((o) => o.op)).toContain("release");
 		expect(fakeStale.ops.some((o) => o.sql?.includes("INSERT INTO messages"))).toBe(false);
+	});
+
+	it("MysqlSessionRepository 支持 session_runs、appendRunEvent 与过期租约 FOR UPDATE 中断", async () => {
+		const fake = createFakeMysqlPool({
+			lockedRunRow: [
+				{
+					id: "run-1",
+					session_id: "s1",
+					user_id: "alice",
+					request_id: "req-1",
+					input_content: "hello",
+					status: "running",
+					owner_instance_id: "app-1",
+					heartbeat_at: "2026-12-05T10:00:00.000Z",
+					lease_expires_at: "2026-12-05T10:00:02.000Z",
+					user_message_seq: 1,
+					last_event_id: 2,
+					created_at: "2026-12-05T10:00:00.000Z",
+					updated_at: "2026-12-05T10:00:00.000Z",
+				},
+			],
+		});
+		const repo = new MysqlSessionRepository({ pool: fake.pool });
+
+		const ev = await repo.appendRunEvent({
+			runId: "run-1",
+			eventType: "delta",
+			payloadJson: JSON.stringify({ text: "chunk" }),
+		});
+		expect(ev.eventId).toBe(3);
+
+		const interrupted = await repo.markRunInterruptedIfLeaseExpired("run-1", new Date("2026-12-05T10:01:00.000Z"));
+		expect(interrupted?.status).toBe("interrupted");
+		expect(interrupted?.lastEventId).toBe(3);
+		expect(interrupted?.errorCode).toBe("INTERRUPTED");
+		expect(fake.ops.some((o) => o.sql?.includes("INSERT INTO session_run_events"))).toBe(true);
 	});
 });

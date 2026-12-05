@@ -938,6 +938,7 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 	const sessionService = sessionRepository
 		? new HttpSessionService({
 				config,
+				instanceId: resolvedInstanceId,
 				workingDir,
 				controlDir,
 				repository: sessionRepository,
@@ -1118,6 +1119,7 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 		scheduler.close();
 		shutdownPromise = (async () => {
 			await transport.stop?.();
+			await sessionService?.drainRuns();
 			await Promise.allSettled([...inFlight]);
 			// A wrapper timeout does not prove the native platform request has settled.
 			while (platformRequests.size) await Promise.allSettled([...platformRequests]);

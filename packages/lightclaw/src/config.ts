@@ -119,6 +119,10 @@ export interface LightClawConfig {
 	disableRunnerCache?: boolean;
 	fauxTtftMs?: number;
 	fauxTokensPerSecond?: number;
+	runLeaseMs?: number;
+	runDeltaFlushMs?: number;
+	runDeltaFlushChars?: number;
+	runPollIntervalMs?: number;
 }
 
 function splitList(value: string | undefined): string[] {
@@ -517,6 +521,27 @@ function loadBase(env: NodeJS.ProcessEnv = process.env): LightClawConfig {
 			return val;
 		})(),
 		fauxTokensPerSecond: positiveNumber(env.LIGHTCLAW_FAUX_TOKENS_PER_SEC, "LIGHTCLAW_FAUX_TOKENS_PER_SEC", 0, false),
+		runLeaseMs: (() => {
+			const val = positiveInteger(env.LIGHTCLAW_RUN_LEASE_MS, 30_000, "LIGHTCLAW_RUN_LEASE_MS", 300_000);
+			if (val < 1_000) throw new Error("LIGHTCLAW_RUN_LEASE_MS 不能小于 1000");
+			return val;
+		})(),
+		runDeltaFlushMs: (() => {
+			const val = positiveInteger(env.LIGHTCLAW_RUN_DELTA_FLUSH_MS, 100, "LIGHTCLAW_RUN_DELTA_FLUSH_MS", 5_000);
+			if (val < 10) throw new Error("LIGHTCLAW_RUN_DELTA_FLUSH_MS 不能小于 10");
+			return val;
+		})(),
+		runDeltaFlushChars: positiveInteger(
+			env.LIGHTCLAW_RUN_DELTA_FLUSH_CHARS,
+			32,
+			"LIGHTCLAW_RUN_DELTA_FLUSH_CHARS",
+			4_096,
+		),
+		runPollIntervalMs: (() => {
+			const val = positiveInteger(env.LIGHTCLAW_RUN_POLL_MS, 200, "LIGHTCLAW_RUN_POLL_MS", 5_000);
+			if (val < 20) throw new Error("LIGHTCLAW_RUN_POLL_MS 不能小于 20");
+			return val;
+		})(),
 	};
 }
 

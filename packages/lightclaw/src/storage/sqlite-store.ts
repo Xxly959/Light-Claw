@@ -8,10 +8,13 @@ import { physicalPath } from "../goals/control.js";
 import type { PolicyDecision } from "../policy/decide.js";
 import {
 	type AppendMessageInput,
+	type AppendSessionRunEventInput,
 	type BeginIdempotencyInput,
 	type BeginIdempotencyResult,
 	type CompleteIdempotencyInput,
+	type CompleteSessionRunInput,
 	type CreateSessionInput,
+	type CreateSessionRunInput,
 	type CursorPage,
 	decodeMessageCursor,
 	decodeSessionCursor,
@@ -19,15 +22,22 @@ import {
 	encodeSessionCursor,
 	INTERRUPTED_MESSAGE_CONTENT,
 	type InterruptedSessionCandidate,
+	isTerminalRunStatus,
+	type MarkRunRunningInput,
 	type MessageRecord,
 	type MessageRole,
 	normalizePageLimit,
 	type ReconciledInterruptedSession,
 	type ReleaseIdempotencyInput,
 	type RenewIdempotencyLeaseInput,
+	type RenewRunLeaseInput,
 	type SessionRecord,
 	type SessionRepository,
 	type SessionRepositoryHealth,
+	type SessionRunEventRecord,
+	type SessionRunEventType,
+	type SessionRunRecord,
+	type SessionRunStatus,
 	StaleFencingTokenError,
 } from "./session-repository.js";
 
@@ -333,6 +343,45 @@ CREATE INDEX IF NOT EXISTS idx_idempotency_status_lease ON idempotency_keys (sta
 		version: 4,
 		sql: `
 ALTER TABLE sessions ADD COLUMN last_fencing_token INTEGER NOT NULL DEFAULT 0;
+`,
+	},
+	{
+		version: 5,
+		sql: `
+CREATE TABLE IF NOT EXISTS session_runs (
+	id TEXT PRIMARY KEY,
+	session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+	user_id TEXT NOT NULL,
+	request_id TEXT NOT NULL,
+	input_content TEXT NOT NULL,
+	status TEXT NOT NULL,
+	owner_instance_id TEXT NOT NULL,
+	heartbeat_at TEXT NOT NULL,
+	lease_expires_at TEXT NOT NULL,
+	user_message_seq INTEGER,
+	assistant_message_seq INTEGER,
+	last_event_id INTEGER NOT NULL DEFAULT 0,
+	stop_reason TEXT,
+	error_code TEXT,
+	error_message TEXT,
+	created_at TEXT NOT NULL,
+	started_at TEXT,
+	completed_at TEXT,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_runs_session_created ON session_runs (session_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_session_runs_user_created ON session_runs (user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_session_runs_status_lease ON session_runs (status, lease_expires_at);
+
+CREATE TABLE IF NOT EXISTS session_run_events (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	run_id TEXT NOT NULL REFERENCES session_runs(id) ON DELETE CASCADE,
+	event_id INTEGER NOT NULL,
+	event_type TEXT NOT NULL,
+	payload_json TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	UNIQUE (run_id, event_id)
+);
 `,
 	},
 ];
@@ -920,6 +969,58 @@ export class SqliteControlStore {
 		};
 	}
 
+	private mapSessionRunRow(row: Record<string, unknown>): SessionRunRecord {
+		const statusRaw = asString(row.status);
+		const status: SessionRunStatus =
+			statusRaw === "queued" ||
+			statusRaw === "running" ||
+			statusRaw === "completed" ||
+			statusRaw === "failed" ||
+			statusRaw === "aborted" ||
+			statusRaw === "interrupted"
+				? statusRaw
+				: "interrupted";
+		const userMsgSeq = asOptionalNumber(row.user_message_seq);
+		const assistantMsgSeq = asOptionalNumber(row.assistant_message_seq);
+		return {
+			id: asString(row.id),
+			sessionId: asString(row.session_id),
+			userId: asString(row.user_id),
+			requestId: asString(row.request_id),
+			inputContent: asString(row.input_content),
+			status,
+			ownerInstanceId: asString(row.owner_instance_id),
+			heartbeatAt: asString(row.heartbeat_at),
+			leaseExpiresAt: asString(row.lease_expires_at),
+			...(userMsgSeq !== undefined ? { userMessageSeq: userMsgSeq } : {}),
+			...(assistantMsgSeq !== undefined ? { assistantMessageSeq: assistantMsgSeq } : {}),
+			lastEventId: asNumber(row.last_event_id),
+			...(asOptionalString(row.stop_reason) ? { stopReason: asOptionalString(row.stop_reason) } : {}),
+			...(asOptionalString(row.error_code) ? { errorCode: asOptionalString(row.error_code) } : {}),
+			...(asOptionalString(row.error_message) ? { errorMessage: asOptionalString(row.error_message) } : {}),
+			createdAt: asString(row.created_at),
+			...(asOptionalString(row.started_at) ? { startedAt: asOptionalString(row.started_at) } : {}),
+			...(asOptionalString(row.completed_at) ? { completedAt: asOptionalString(row.completed_at) } : {}),
+			updatedAt: asString(row.updated_at),
+		};
+	}
+
+	private mapSessionRunEventRow(row: Record<string, unknown>): SessionRunEventRecord {
+		const typeRaw = asString(row.event_type);
+		const eventType: SessionRunEventType =
+			typeRaw === "start" || typeRaw === "delta" || typeRaw === "tool" || typeRaw === "done" || typeRaw === "error"
+				? typeRaw
+				: "error";
+		return {
+			id: asNumber(row.id),
+			runId: asString(row.run_id),
+			eventId: asNumber(row.event_id),
+			eventType,
+			payloadJson: asString(row.payload_json),
+			createdAt: asString(row.created_at),
+		};
+	}
+
 	createSession(input: CreateSessionInput): SessionRecord {
 		this.assertOpen();
 		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
@@ -1435,6 +1536,297 @@ export class SqliteControlStore {
 		return Number(res.changes);
 	}
 
+	createRun(input: CreateSessionRunInput): SessionRunRecord {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		const now = input.now ?? new Date();
+		const nowIso = now.toISOString();
+		const leaseExpiresIso = new Date(now.getTime() + Math.max(500, input.leaseTtlMs)).toISOString();
+		const id = input.id?.trim() || randomUUID();
+		this.db
+			.prepare(
+				`INSERT INTO session_runs (
+					id, session_id, user_id, request_id, input_content,
+					status, owner_instance_id, heartbeat_at, lease_expires_at,
+					last_event_id, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, 0, ?, ?)`,
+			)
+			.run(
+				id,
+				input.sessionId,
+				input.userId,
+				input.requestId,
+				input.inputContent,
+				input.ownerInstanceId,
+				nowIso,
+				leaseExpiresIso,
+				nowIso,
+				nowIso,
+			);
+		return {
+			id,
+			sessionId: input.sessionId,
+			userId: input.userId,
+			requestId: input.requestId,
+			inputContent: input.inputContent,
+			status: "queued",
+			ownerInstanceId: input.ownerInstanceId,
+			heartbeatAt: nowIso,
+			leaseExpiresAt: leaseExpiresIso,
+			lastEventId: 0,
+			createdAt: nowIso,
+			updatedAt: nowIso,
+		};
+	}
+
+	getRunForUser(runId: string, userId: string): SessionRunRecord | undefined {
+		this.assertOpen();
+		const row = this.db
+			.prepare(
+				`SELECT id, session_id, user_id, request_id, input_content,
+					status, owner_instance_id, heartbeat_at, lease_expires_at,
+					user_message_seq, assistant_message_seq, last_event_id,
+					stop_reason, error_code, error_message,
+					created_at, started_at, completed_at, updated_at
+				FROM session_runs
+				WHERE id = ? AND user_id = ? LIMIT 1`,
+			)
+			.get(runId, userId) as Record<string, unknown> | undefined;
+		return row ? this.mapSessionRunRow(row) : undefined;
+	}
+
+	markRunRunning(input: MarkRunRunningInput): boolean {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		const nowIso = (input.now ?? new Date()).toISOString();
+		const res = this.db
+			.prepare(
+				`UPDATE session_runs
+				SET status = 'running', user_message_seq = ?, heartbeat_at = ?, lease_expires_at = ?,
+					started_at = COALESCE(started_at, ?), updated_at = ?
+				WHERE id = ? AND owner_instance_id = ? AND status IN ('queued', 'running')`,
+			)
+			.run(
+				input.userMessageSeq,
+				nowIso,
+				input.leaseExpiresAt.toISOString(),
+				nowIso,
+				nowIso,
+				input.runId,
+				input.ownerInstanceId,
+			);
+		return res.changes === 1;
+	}
+
+	renewRunLease(input: RenewRunLeaseInput): boolean {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		const nowIso = (input.now ?? new Date()).toISOString();
+		const res = this.db
+			.prepare(
+				`UPDATE session_runs
+				SET heartbeat_at = ?, lease_expires_at = ?, updated_at = ?
+				WHERE id = ? AND owner_instance_id = ? AND status IN ('queued', 'running')`,
+			)
+			.run(nowIso, input.leaseExpiresAt.toISOString(), nowIso, input.runId, input.ownerInstanceId);
+		return res.changes === 1;
+	}
+
+	completeRun(input: CompleteSessionRunInput): boolean {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		const nowIso = (input.now ?? new Date()).toISOString();
+		const res = this.db
+			.prepare(
+				`UPDATE session_runs
+				SET status = ?, assistant_message_seq = COALESCE(?, assistant_message_seq),
+					stop_reason = ?, error_code = ?, error_message = ?,
+					completed_at = ?, updated_at = ?
+				WHERE id = ? AND owner_instance_id = ? AND status IN ('queued', 'running')`,
+			)
+			.run(
+				input.status,
+				input.assistantMessageSeq ?? null,
+				input.stopReason ?? null,
+				input.errorCode ?? null,
+				input.errorMessage ?? null,
+				nowIso,
+				nowIso,
+				input.runId,
+				input.ownerInstanceId,
+			);
+		return res.changes === 1;
+	}
+
+	appendRunEvent(input: AppendSessionRunEventInput): SessionRunEventRecord {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		const nowIso = (input.now ?? new Date()).toISOString();
+		this.db.exec("BEGIN IMMEDIATE;");
+		try {
+			const runRow = this.db
+				.prepare("SELECT last_event_id FROM session_runs WHERE id = ? LIMIT 1")
+				.get(input.runId) as { last_event_id?: number } | undefined;
+			if (!runRow) {
+				this.db.exec("ROLLBACK;");
+				throw new Error(`Run ${input.runId} not found`);
+			}
+			const currentLast = asNumber(runRow.last_event_id);
+			const nextEventId = input.eventId ?? currentLast + 1;
+			const insertRes = this.db
+				.prepare(
+					`INSERT INTO session_run_events (run_id, event_id, event_type, payload_json, created_at)
+					VALUES (?, ?, ?, ?, ?)`,
+				)
+				.run(input.runId, nextEventId, input.eventType, input.payloadJson, nowIso);
+			this.db
+				.prepare("UPDATE session_runs SET last_event_id = MAX(last_event_id, ?), updated_at = ? WHERE id = ?")
+				.run(nextEventId, nowIso, input.runId);
+			this.db.exec("COMMIT;");
+			return {
+				id: Number(insertRes.lastInsertRowid),
+				runId: input.runId,
+				eventId: nextEventId,
+				eventType: input.eventType,
+				payloadJson: input.payloadJson,
+				createdAt: nowIso,
+			};
+		} catch (error) {
+			try {
+				this.db.exec("ROLLBACK;");
+			} catch {}
+			throw error;
+		}
+	}
+
+	listRunEvents(runId: string, afterEventId: number, limit = 200): SessionRunEventRecord[] {
+		this.assertOpen();
+		const cappedLimit = Math.min(Math.max(1, Math.trunc(limit)), 1000);
+		const rows = this.db
+			.prepare(
+				`SELECT id, run_id, event_id, event_type, payload_json, created_at
+				FROM session_run_events
+				WHERE run_id = ? AND event_id > ?
+				ORDER BY event_id ASC
+				LIMIT ?`,
+			)
+			.all(runId, Math.max(0, Math.trunc(afterEventId)), cappedLimit) as Array<Record<string, unknown>>;
+		return rows.map((row) => this.mapSessionRunEventRow(row));
+	}
+
+	private interruptRunTx(
+		runId: string,
+		nowMs: number,
+		nowIso: string,
+		requireExpired: boolean,
+	): SessionRunRecord | undefined {
+		this.db.exec("BEGIN IMMEDIATE;");
+		try {
+			const row = this.db
+				.prepare(
+					`SELECT id, session_id, user_id, request_id, input_content,
+						status, owner_instance_id, heartbeat_at, lease_expires_at,
+						user_message_seq, assistant_message_seq, last_event_id,
+						stop_reason, error_code, error_message,
+						created_at, started_at, completed_at, updated_at
+					FROM session_runs WHERE id = ? LIMIT 1`,
+				)
+				.get(runId) as Record<string, unknown> | undefined;
+			if (!row) {
+				this.db.exec("ROLLBACK;");
+				return undefined;
+			}
+			const existing = this.mapSessionRunRow(row);
+			if (isTerminalRunStatus(existing.status)) {
+				this.db.exec("ROLLBACK;");
+				return undefined;
+			}
+			if (requireExpired) {
+				const leaseMs = Date.parse(existing.leaseExpiresAt);
+				if (Number.isFinite(leaseMs) && leaseMs > nowMs) {
+					this.db.exec("ROLLBACK;");
+					return undefined;
+				}
+			}
+			const nextEventId = existing.lastEventId + 1;
+			const errorCode = "INTERRUPTED";
+			const errorMessage = "run interrupted by unexpected process exit";
+			const stopReason = "interrupted";
+			this.db
+				.prepare(
+					`UPDATE session_runs
+					SET status = 'interrupted', stop_reason = ?, error_code = ?, error_message = ?,
+						last_event_id = ?, completed_at = ?, updated_at = ?
+					WHERE id = ? AND status IN ('queued', 'running')`,
+				)
+				.run(stopReason, errorCode, errorMessage, nextEventId, nowIso, nowIso, runId);
+			this.db
+				.prepare(
+					`INSERT INTO session_run_events (run_id, event_id, event_type, payload_json, created_at)
+					VALUES (?, ?, 'error', ?, ?)`,
+				)
+				.run(
+					runId,
+					nextEventId,
+					JSON.stringify({ code: errorCode, message: errorMessage, stop_reason: stopReason }),
+					nowIso,
+				);
+			this.db.exec("COMMIT;");
+			return {
+				...existing,
+				status: "interrupted",
+				lastEventId: nextEventId,
+				stopReason,
+				errorCode,
+				errorMessage,
+				completedAt: nowIso,
+				updatedAt: nowIso,
+			};
+		} catch (error) {
+			try {
+				this.db.exec("ROLLBACK;");
+			} catch {}
+			throw error;
+		}
+	}
+
+	markRunInterruptedIfLeaseExpired(runId: string, now: Date = new Date()): SessionRunRecord | undefined {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		return this.interruptRunTx(runId, now.getTime(), now.toISOString(), true);
+	}
+
+	markExpiredRunsInterrupted(
+		now: Date = new Date(),
+		options: { includeUnexpired?: boolean } = {},
+	): SessionRunRecord[] {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		const nowMs = now.getTime();
+		const nowIso = now.toISOString();
+		const rows = this.db
+			.prepare(
+				`SELECT id, lease_expires_at
+				FROM session_runs
+				WHERE status IN ('queued', 'running')
+				ORDER BY created_at ASC`,
+			)
+			.all() as Array<Record<string, unknown>>;
+		const interrupted: SessionRunRecord[] = [];
+		const requireExpired = options.includeUnexpired !== true;
+		for (const row of rows) {
+			const id = asString(row.id);
+			if (!id) continue;
+			if (requireExpired) {
+				const leaseMs = Date.parse(asString(row.lease_expires_at));
+				if (Number.isFinite(leaseMs) && leaseMs > nowMs) continue;
+			}
+			const updated = this.interruptRunTx(id, nowMs, nowIso, requireExpired);
+			if (updated) interrupted.push(updated);
+		}
+		return interrupted;
+	}
+
 	explainQueryPlan(sql: string, ...params: SQLInputValue[]): Array<{ id: number; parent: number; detail: string }> {
 		this.assertOpen();
 		const rows = this.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<Record<string, unknown>>;
@@ -1561,6 +1953,42 @@ export class SqliteSessionRepository implements SessionRepository {
 
 	async reconcileInterruptedSessions(): Promise<ReconciledInterruptedSession[]> {
 		return this.store.reconcileInterruptedSessions();
+	}
+
+	async createRun(input: CreateSessionRunInput): Promise<SessionRunRecord> {
+		return this.store.createRun(input);
+	}
+
+	async getRunForUser(runId: string, userId: string): Promise<SessionRunRecord | undefined> {
+		return this.store.getRunForUser(runId, userId);
+	}
+
+	async markRunRunning(input: MarkRunRunningInput): Promise<boolean> {
+		return this.store.markRunRunning(input);
+	}
+
+	async renewRunLease(input: RenewRunLeaseInput): Promise<boolean> {
+		return this.store.renewRunLease(input);
+	}
+
+	async completeRun(input: CompleteSessionRunInput): Promise<boolean> {
+		return this.store.completeRun(input);
+	}
+
+	async appendRunEvent(input: AppendSessionRunEventInput): Promise<SessionRunEventRecord> {
+		return this.store.appendRunEvent(input);
+	}
+
+	async listRunEvents(runId: string, afterEventId: number, limit?: number): Promise<SessionRunEventRecord[]> {
+		return this.store.listRunEvents(runId, afterEventId, limit);
+	}
+
+	async markRunInterruptedIfLeaseExpired(runId: string, now?: Date): Promise<SessionRunRecord | undefined> {
+		return this.store.markRunInterruptedIfLeaseExpired(runId, now);
+	}
+
+	async markExpiredRunsInterrupted(now?: Date, options?: { includeUnexpired?: boolean }): Promise<SessionRunRecord[]> {
+		return this.store.markExpiredRunsInterrupted(now, options);
 	}
 
 	async healthCheck(): Promise<SessionRepositoryHealth> {

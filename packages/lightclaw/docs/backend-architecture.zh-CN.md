@@ -56,6 +56,10 @@
 - `LIGHTCLAW_SESSION_LOCK_WAIT_MS`（等锁有界超时，默认 `10000`，超时返回 `409`）
 - `LIGHTCLAW_RATE_LIMIT_BACKEND`（`memory | redis`；配置 `LIGHTCLAW_REDIS_URL` 时默认 `redis`）
 - `LIGHTCLAW_DISABLE_RUNNER_CACHE`（默认 `false`；设为 `true` 时每次请求后强制释放 `AgentRunner`）
+- `LIGHTCLAW_RUN_LEASE_MS`（异步/同步 run 租约时长，默认 `30000`，范围 `1000..300000`）
+- `LIGHTCLAW_RUN_DELTA_FLUSH_MS`（增量输出合并刷盘时间窗口，默认 `100`，范围 `10..5000`）
+- `LIGHTCLAW_RUN_DELTA_FLUSH_CHARS`（增量输出合并字符阈值，默认 `32`，范围 `1..4096`）
+- `LIGHTCLAW_RUN_POLL_MS`（跨实例订阅 `GET /runs/:id/events` 数据库轮询间隔，默认 `200`，范围 `20..5000`）
 
 ---
 
@@ -79,7 +83,23 @@
 
 ---
 
-## 6. 离线基准复现
+## 6. 异步长任务 Runs、事件持久化与 SSE `Last-Event-ID` 断线续传
+
+1. **单一执行路径与后台 `202 Accepted` 受理**：
+   - `POST /api/v1/sessions/:id/runs`（支持可选 `Idempotency-Key`）写入 `session_runs` 后立即返回 `202 Accepted`（含 `run_id`）并转入后台执行；客户端断开 SSE 订阅仅中止本地订阅循环，不会取消后台推理；
+   - 原同步接口 `POST /api/v1/sessions/:id/messages` 在 `HttpSessionService` 内同样创建 `session_runs` 记录并复用同一个 `executeRun()` 管线等待结束，只维护一套执行/锁/持久化逻辑，返回体同步透出 `run_id`。
+2. **Delta 合并落库与严格单调 `Last-Event-ID`**：
+   - 运行期输出的逐 token 增量通过 `RunEventPersister` 在内存按 `LIGHTCLAW_RUN_DELTA_FLUSH_CHARS`（默认 `32` 字符）与 `LIGHTCLAW_RUN_DELTA_FLUSH_MS`（默认 `100 ms`）双阈值合并后再持久化至 `session_run_events`，避免单 token 一次数据库写入导致的写放大；
+   - 每条落库事件获得单调递增 `event_id`，SSE 帧按 `id: <event_id>` 下发；客户端携带 `Last-Event-ID`（或 `?last_event_id=`）调用 `GET /api/v1/runs/:id/events` 时，仅补发与推送 `event_id > cursor` 的事件并维持游标单调前进，实现同实例历史补发到实时推流衔接不丢不重。
+3. **心跳租约与进程崩溃中断判定**：
+   - `session_runs` 记录 `owner_instance_id`、`heartbeat_at` 与 `lease_expires_at` 并按 `leaseMs / 3` 周期续约；
+   - 进程异常退出后，既可在节点重启时经 `reconcileInterruptedSessions()` 清理过期未完成 run（单实例按 `instance.lock` 清理全部残留 run，多实例仅清理 `lease_expires_at <= now` 的过期 run），也可在客户端按需调用 `GET /api/v1/runs/:id` 或 `GET /runs/:id/events` 时自动将已过期的未终态 run 原子标记为 `status='interrupted'` 并追加终态 `error` 事件（同步按需核对悬空 `user` 消息以对齐 `context.jsonl`）。
+4. **跨实例订阅降级策略（无 MQ / PubSub）**：
+   - 若任务执行实例（`app-1`）与 SSE 重连实例（`app-2`）不是同一个节点，`app-2` 本地 `activeRuns` 不存在该 `run_id`，`subscribeRunEvents` 自动退回到按 `LIGHTCLAW_RUN_POLL_MS`（默认 `200 ms`）递增游标轮询 `session_run_events` 直至见到终态事件，以极小的轮询延迟与可控额外读库换取零 MQ/PubSub 外部运维复杂度。
+
+---
+
+## 7. 离线基准复现
 
 - 运行本地基准（零网络/零付费凭证）：
   ```bash

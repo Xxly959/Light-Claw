@@ -29,6 +29,51 @@ export const SendMessageBodySchema = Type.Object(
 
 export type SendMessageBody = Static<typeof SendMessageBodySchema>;
 
+export const CreateRunBodySchema = Type.Object(
+	{
+		content: Type.String({
+			minLength: 1,
+			maxLength: 32_000,
+			description: "User message content to execute asynchronously in the background",
+		}),
+	},
+	{ additionalProperties: false },
+);
+
+export type CreateRunBody = Static<typeof CreateRunBodySchema>;
+
+export const RunDtoSchema = Type.Object(
+	{
+		id: Type.String({ description: "Run UUID" }),
+		run_id: Type.String({ description: "Run UUID alias matching id" }),
+		session_id: Type.String({ description: "Session UUID" }),
+		user_id: Type.String({ description: "Authenticated owner user ID" }),
+		request_id: Type.String({ description: "Originating request ID" }),
+		status: Type.Union([
+			Type.Literal("queued"),
+			Type.Literal("running"),
+			Type.Literal("completed"),
+			Type.Literal("failed"),
+			Type.Literal("aborted"),
+			Type.Literal("interrupted"),
+		]),
+		owner_instance_id: Type.String({ description: "Instance ID holding the run execution lease" }),
+		heartbeat_at: Type.String({ format: "date-time" }),
+		lease_expires_at: Type.String({ format: "date-time" }),
+		user_message_seq: Type.Optional(Type.Integer({ minimum: 1 })),
+		assistant_message_seq: Type.Optional(Type.Integer({ minimum: 1 })),
+		last_event_id: Type.Integer({ minimum: 0 }),
+		stop_reason: Type.Optional(Type.String()),
+		error_code: Type.Optional(Type.String()),
+		error_message: Type.Optional(Type.String()),
+		created_at: Type.String({ format: "date-time" }),
+		started_at: Type.Optional(Type.String({ format: "date-time" })),
+		completed_at: Type.Optional(Type.String({ format: "date-time" })),
+		updated_at: Type.String({ format: "date-time" }),
+	},
+	{ additionalProperties: false },
+);
+
 export const SessionDtoSchema = Type.Object(
 	{
 		id: Type.String({ description: "Session UUID" }),
@@ -87,6 +132,7 @@ export const MessageListDataSchema = Type.Object(
 export const SendMessageDataSchema = Type.Object(
 	{
 		session_id: Type.String(),
+		run_id: Type.Optional(Type.String()),
 		user_message: MessageDtoSchema,
 		assistant_message: MessageDtoSchema,
 	},
@@ -159,6 +205,14 @@ export function validateSessionIdParam(raw: string): string {
 	const trimmed = raw.trim();
 	if (!SESSION_ID_REGEX.test(trimmed)) {
 		throw new HttpApiError(400, "INVALID_ARGUMENT", "session_id 格式非法");
+	}
+	return trimmed;
+}
+
+export function validateRunIdParam(raw: string): string {
+	const trimmed = raw.trim();
+	if (!SESSION_ID_REGEX.test(trimmed)) {
+		throw new HttpApiError(400, "INVALID_ARGUMENT", "run_id 格式非法");
 	}
 	return trimmed;
 }

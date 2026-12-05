@@ -17,6 +17,7 @@ export {
 	DEFAULT_MAX_JSON_BODY_BYTES,
 	envelopeError,
 	envelopeSuccess,
+	extractLastEventId,
 	HttpApiError,
 	type HttpErrorCode,
 	type HttpJsonResult,
@@ -31,22 +32,31 @@ export {
 	type InMemoryUserRateLimiterOptions,
 } from "./http/rate-limit.js";
 export {
+	type CreateRunBody,
+	CreateRunBodySchema,
 	type CreateSessionBody,
 	CreateSessionBodySchema,
+	RunDtoSchema,
 	type SendMessageBody,
 	SendMessageBodySchema,
+	validateRunIdParam,
 	validateSchema,
 } from "./http/schemas.js";
 export {
+	type CreateSessionRunRequest,
 	HttpSessionService,
 	type HttpSessionServiceOptions,
 	httpChannelIdForSession,
 	type MessageDto,
+	type RunDto,
+	type RunStreamFrame,
 	type SendSessionMessageInput,
 	type SendSessionMessageResult,
 	type SessionDto,
 	type SessionStreamEvent,
+	type SubscribeRunEventsInput,
 	toMessageDto,
+	toRunDto,
 	toSessionDto,
 } from "./http/session-service.js";
 export type { McpManager } from "./mcp/manager.js";
@@ -96,17 +106,27 @@ export {
 } from "./storage/mysql-store.js";
 export {
 	type AppendMessageInput,
+	type AppendSessionRunEventInput,
+	type CompleteSessionRunInput,
 	type CreateSessionInput,
+	type CreateSessionRunInput,
 	type CursorPage,
 	INTERRUPTED_MESSAGE_CONTENT,
 	type InterruptedSessionCandidate,
 	InvalidCursorError,
+	isTerminalRunStatus,
+	type MarkRunRunningInput,
 	type MessageRecord,
 	type MessageRole,
 	type ReconciledInterruptedSession,
+	type RenewRunLeaseInput,
 	type SessionRecord,
 	type SessionRepository,
 	type SessionRepositoryHealth,
+	type SessionRunEventRecord,
+	type SessionRunEventType,
+	type SessionRunRecord,
+	type SessionRunStatus,
 	StaleFencingTokenError,
 } from "./storage/session-repository.js";
 export { SqliteControlStore, SqliteSessionRepository, type SqliteStoreStats } from "./storage/sqlite-store.js";

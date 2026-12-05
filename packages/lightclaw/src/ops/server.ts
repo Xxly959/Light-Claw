@@ -9,6 +9,7 @@ import {
 	envelopeError,
 	envelopeSuccess,
 	extractIdempotencyKey,
+	extractLastEventId,
 	HttpApiError,
 	parseJsonBody,
 	resolveRequestId,
@@ -16,13 +17,20 @@ import {
 } from "../http/protocol.js";
 import type { HttpUserRateLimiter } from "../http/rate-limit.js";
 import {
+	CreateRunBodySchema,
 	CreateSessionBodySchema,
 	parseCursorLimitParam,
 	SendMessageBodySchema,
+	validateRunIdParam,
 	validateSchema,
 	validateSessionIdParam,
 } from "../http/schemas.js";
-import type { HttpSessionService, SendSessionMessageResult, SessionStreamEvent } from "../http/session-service.js";
+import type {
+	HttpSessionService,
+	RunStreamFrame,
+	SendSessionMessageResult,
+	SessionStreamEvent,
+} from "../http/session-service.js";
 import type { McpServerSnapshot } from "../mcp/types.js";
 import { SessionLockTimeoutError, SessionLockUnavailableError } from "../redis/session-lock.js";
 import { InvalidCursorError, StaleFencingTokenError } from "../storage/session-repository.js";
@@ -129,8 +137,9 @@ function resolveWantsStream(
 	return wantsStream;
 }
 
-function formatSseFrame(frame: SessionStreamEvent): string {
-	return `event: ${frame.event}\ndata: ${JSON.stringify(frame.data)}\n\n`;
+function formatSseFrame(frame: SessionStreamEvent | RunStreamFrame): string {
+	const idLine = frame.id !== undefined ? `id: ${frame.id}\n` : "";
+	return `${idLine}event: ${frame.event}\ndata: ${JSON.stringify(frame.data)}\n\n`;
 }
 
 function buildSseReplayFrames(responseJson: string, fallbackRequestId: string): SessionStreamEvent[] {
@@ -205,22 +214,45 @@ async function readIncomingBody(req: IncomingMessage, maxBytes: number): Promise
 	return Buffer.concat(chunks).toString("utf8");
 }
 
-function matchSessionRoute(
-	pathname: string,
-): { kind: "collection" } | { kind: "item"; sessionId: string } | { kind: "messages"; sessionId: string } | null {
+type SessionApiRoute =
+	| { kind: "collection" }
+	| { kind: "item"; sessionId: string }
+	| { kind: "messages"; sessionId: string }
+	| { kind: "session_runs"; sessionId: string }
+	| { kind: "run_item"; runId: string }
+	| { kind: "run_events"; runId: string };
+
+function matchSessionRoute(pathname: string): SessionApiRoute | null {
 	if (pathname === "/api/v1/sessions") return { kind: "collection" };
-	if (!pathname.startsWith("/api/v1/sessions/")) return null;
-	const rest = pathname.slice("/api/v1/sessions/".length);
-	if (rest.endsWith("/messages")) {
-		const rawId = rest.slice(0, -"/messages".length);
-		if (!rawId || rawId.includes("/")) return null;
-		return { kind: "messages", sessionId: decodeURIComponent(rawId) };
+	if (pathname.startsWith("/api/v1/sessions/")) {
+		const rest = pathname.slice("/api/v1/sessions/".length);
+		if (rest.endsWith("/messages")) {
+			const rawId = rest.slice(0, -"/messages".length);
+			if (!rawId || rawId.includes("/")) return null;
+			return { kind: "messages", sessionId: decodeURIComponent(rawId) };
+		}
+		if (rest.endsWith("/runs")) {
+			const rawId = rest.slice(0, -"/runs".length);
+			if (!rawId || rawId.includes("/")) return null;
+			return { kind: "session_runs", sessionId: decodeURIComponent(rawId) };
+		}
+		if (!rest || rest.includes("/")) return null;
+		return { kind: "item", sessionId: decodeURIComponent(rest) };
 	}
-	if (!rest || rest.includes("/")) return null;
-	return { kind: "item", sessionId: decodeURIComponent(rest) };
+	if (pathname.startsWith("/api/v1/runs/")) {
+		const rest = pathname.slice("/api/v1/runs/".length);
+		if (rest.endsWith("/events")) {
+			const rawId = rest.slice(0, -"/events".length);
+			if (!rawId || rawId.includes("/")) return null;
+			return { kind: "run_events", runId: decodeURIComponent(rawId) };
+		}
+		if (!rest || rest.includes("/")) return null;
+		return { kind: "run_item", runId: decodeURIComponent(rest) };
+	}
+	return null;
 }
 
-/** 归一化路由模板，防止 Prometheus route 标签因 session_id 基数爆炸。 */
+/** 归一化路由模板，防止 Prometheus route 标签因 session_id / run_id 基数爆炸。 */
 export function normalizeHttpRoute(pathname: string): string {
 	switch (pathname) {
 		case "/healthz":
@@ -236,9 +268,20 @@ export function normalizeHttpRoute(pathname: string): string {
 		default: {
 			const route = matchSessionRoute(pathname);
 			if (!route) return "/unknown";
-			if (route.kind === "collection") return "/api/v1/sessions";
-			if (route.kind === "item") return "/api/v1/sessions/:id";
-			return "/api/v1/sessions/:id/messages";
+			switch (route.kind) {
+				case "collection":
+					return "/api/v1/sessions";
+				case "item":
+					return "/api/v1/sessions/:id";
+				case "messages":
+					return "/api/v1/sessions/:id/messages";
+				case "session_runs":
+					return "/api/v1/sessions/:id/runs";
+				case "run_item":
+					return "/api/v1/runs/:id";
+				case "run_events":
+					return "/api/v1/runs/:id/events";
+			}
 		}
 	}
 }
@@ -643,6 +686,138 @@ export class OpsHttpServer {
 		}
 	}
 
+	private async executePostRuns(options: {
+		headers: Record<string, string | string[] | undefined>;
+		rawBody: string | undefined;
+		sessionId: string;
+		requestId: string;
+	}): Promise<OpsHttpResponse> {
+		const mount = this.options.sessionApi;
+		if (!mount) {
+			return envelopeError(404, "SESSION_NOT_FOUND", options.requestId, "Session API 未启用");
+		}
+		try {
+			const { actor, rateLimitHeaders } = await this.authenticateAndRateLimitSessionActor(options.headers);
+			const sessionId = validateSessionIdParam(options.sessionId);
+			const maxBytes = mount.maxBodyBytes ?? DEFAULT_MAX_JSON_BODY_BYTES;
+			const rawText = options.rawBody ?? "";
+			if (Buffer.byteLength(rawText, "utf8") > maxBytes) {
+				throw new HttpApiError(413, "PAYLOAD_TOO_LARGE", `请求体超过 ${maxBytes} 字节限制`);
+			}
+			const idempotencyKey = extractIdempotencyKey(options.headers);
+			await mount.service.getSession(actor.userId, sessionId);
+
+			let validatedBody: { content: string } | undefined;
+			let leaseOwner: string | undefined;
+			let idempotencySettled = false;
+
+			if (idempotencyKey) {
+				const requestHash = computeIdempotencyRequestHash(sessionId, options.rawBody, "runs");
+				leaseOwner = randomUUID();
+				const leaseTtlMs = mount.service.idempotencyLeaseMs;
+				const recordTtlMs = mount.service.idempotencyTtlMs;
+				const idem = await mount.service.beginIdempotency({
+					userId: actor.userId,
+					idempotencyKey,
+					sessionId,
+					requestHash,
+					leaseOwner,
+					leaseTtlMs,
+					recordTtlMs,
+				});
+				if (idem.outcome === "mismatch") {
+					this.recordIdempotencyMetric("mismatch");
+					return this.applyHeaders(
+						envelopeError(422, "UNPROCESSABLE_ENTITY", options.requestId, "Idempotency-Key 已绑定不同请求内容"),
+						rateLimitHeaders,
+					);
+				}
+				if (idem.outcome === "in_progress") {
+					this.recordIdempotencyMetric("conflict");
+					return this.applyHeaders(
+						envelopeError(409, "CONFLICT", options.requestId, "相同 Idempotency-Key 的请求正在执行中", {
+							lease_expires_at: idem.leaseExpiresAt,
+						}),
+						rateLimitHeaders,
+					);
+				}
+				if (idem.outcome === "replay") {
+					this.recordIdempotencyMetric("replay");
+					return {
+						status: idem.httpStatus,
+						headers: {
+							"Content-Type": "application/json; charset=utf-8",
+							"Cache-Control": "no-store",
+							"X-Request-Id": options.requestId,
+							"X-Idempotency-Replayed": "true",
+							...rateLimitHeaders,
+						},
+						body: idem.responseJson,
+					};
+				}
+
+				this.recordIdempotencyMetric("miss");
+				try {
+					const parsed = parseJsonBody(options.rawBody, maxBytes);
+					validatedBody = validateSchema(CreateRunBodySchema, parsed);
+				} catch (error) {
+					if (error instanceof HttpApiError && error.status >= 400 && error.status < 500) {
+						const errRes = this.applyHeaders(toErrorResponse(error, options.requestId), rateLimitHeaders);
+						await mount.service.completeIdempotency({
+							userId: actor.userId,
+							idempotencyKey,
+							leaseOwner,
+							httpStatus: errRes.status,
+							responseJson: errRes.body,
+							expiresAt: new Date(Date.now() + recordTtlMs),
+						});
+						idempotencySettled = true;
+						return errRes;
+					}
+					await mount.service
+						.releaseIdempotency({ userId: actor.userId, idempotencyKey, leaseOwner })
+						.catch(() => {});
+					idempotencySettled = true;
+					throw error;
+				}
+			} else {
+				const parsed = parseJsonBody(options.rawBody, maxBytes);
+				validatedBody = validateSchema(CreateRunBodySchema, parsed);
+			}
+
+			try {
+				const runDto = await mount.service.createRun({
+					userId: actor.userId,
+					sessionId,
+					content: validatedBody.content,
+					requestId: options.requestId,
+				});
+				const okRes = envelopeSuccess(202, options.requestId, runDto, "run accepted");
+				if (idempotencyKey && leaseOwner && !idempotencySettled) {
+					await mount.service.completeIdempotency({
+						userId: actor.userId,
+						idempotencyKey,
+						leaseOwner,
+						httpStatus: 202,
+						responseJson: okRes.body,
+						expiresAt: new Date(Date.now() + mount.service.idempotencyTtlMs),
+					});
+					idempotencySettled = true;
+				}
+				return this.applyHeaders(okRes, rateLimitHeaders);
+			} catch (error) {
+				if (idempotencyKey && leaseOwner && !idempotencySettled) {
+					await mount.service
+						.releaseIdempotency({ userId: actor.userId, idempotencyKey, leaseOwner })
+						.catch(() => {});
+				}
+				throw error;
+			}
+		} catch (error) {
+			return toErrorResponse(normalizeSessionApiError(error), options.requestId);
+		}
+	}
+
 	private async handleSessionRequest(
 		req: OpsHttpRequest,
 		pathname: string,
@@ -670,9 +845,59 @@ export class OpsHttpServer {
 				});
 				return exec.response ?? envelopeError(500, "INTERNAL_ERROR", requestId, "未生成 HTTP 响应");
 			}
+			if (route.kind === "session_runs" && method === "POST") {
+				return await this.executePostRuns({
+					headers: req.headers,
+					rawBody: req.body,
+					sessionId: route.sessionId,
+					requestId,
+				});
+			}
 
 			const { actor, rateLimitHeaders } = await this.authenticateAndRateLimitSessionActor(req.headers);
 			const maxBytes = mount.maxBodyBytes ?? DEFAULT_MAX_JSON_BODY_BYTES;
+
+			if (route.kind === "run_item") {
+				const runId = validateRunIdParam(route.runId);
+				if (method === "GET") {
+					const run = await mount.service.getRun(actor.userId, runId);
+					return this.applyHeaders(envelopeSuccess(200, requestId, run), rateLimitHeaders);
+				}
+				return this.applyHeaders(
+					envelopeError(405, "METHOD_NOT_ALLOWED", requestId, `不支持的方法：${method}`),
+					rateLimitHeaders,
+				);
+			}
+
+			if (route.kind === "run_events") {
+				const runId = validateRunIdParam(route.runId);
+				if (method !== "GET") {
+					return this.applyHeaders(
+						envelopeError(405, "METHOD_NOT_ALLOWED", requestId, `不支持的方法：${method}`),
+						rateLimitHeaders,
+					);
+				}
+				const afterEventId = extractLastEventId(req.headers, parsedUrl.searchParams.get("last_event_id"));
+				const frames: RunStreamFrame[] = [];
+				await mount.service.subscribeRunEvents({
+					userId: actor.userId,
+					runId,
+					afterEventId,
+					onFrame: (frame) => {
+						frames.push(frame);
+					},
+				});
+				return {
+					status: 200,
+					headers: {
+						"Content-Type": "text/event-stream; charset=utf-8",
+						"Cache-Control": "no-cache, no-transform",
+						"X-Request-Id": requestId,
+						...rateLimitHeaders,
+					},
+					body: frames.map(formatSseFrame).join(""),
+				};
+			}
 
 			if (route.kind === "collection") {
 				if (method === "POST") {
@@ -768,7 +993,11 @@ export class OpsHttpServer {
 					body: this.options.sessionApi.docsHtml,
 				};
 			}
-			if (pathname === "/api/v1/sessions" || pathname.startsWith("/api/v1/sessions/")) {
+			if (
+				pathname === "/api/v1/sessions" ||
+				pathname.startsWith("/api/v1/sessions/") ||
+				pathname.startsWith("/api/v1/runs/")
+			) {
 				return await this.handleSessionRequest(req, pathname, parsedUrl, requestId);
 			}
 		}
@@ -914,6 +1143,85 @@ export class OpsHttpServer {
 						res.writeHead(exec.response.status, this.withInstanceHeaders(exec.response.headers));
 						res.end(exec.response.body);
 					} else if (!res.writableEnded) {
+						res.end();
+					}
+				} finally {
+					req.off("aborted", onClose);
+					res.off("close", onClose);
+					if (streamBegun) {
+						this.activeSseConnections = Math.max(0, this.activeSseConnections - 1);
+						this.options.metrics?.setGauge("lightclaw_sse_active_connections", this.activeSseConnections);
+					}
+					this.observeHttpMetric(method, parsedUrl.pathname, statusCode, startedAt);
+				}
+				return;
+			}
+		}
+
+		if (mount && method === "GET") {
+			const route = matchSessionRoute(parsedUrl.pathname);
+			if (route?.kind === "run_events") {
+				let statusCode = 200;
+				let streamBegun = false;
+				const abortController = new AbortController();
+				const onClose = () => {
+					if (!res.writableEnded) abortController.abort();
+				};
+				try {
+					const { actor, rateLimitHeaders } = await this.authenticateAndRateLimitSessionActor(req.headers);
+					const runId = validateRunIdParam(route.runId);
+					const afterEventId = extractLastEventId(req.headers, parsedUrl.searchParams.get("last_event_id"));
+					await mount.service.getRun(actor.userId, runId);
+
+					req.on("aborted", onClose);
+					res.on("close", onClose);
+					streamBegun = true;
+					this.activeSseConnections += 1;
+					this.options.metrics?.setGauge("lightclaw_sse_active_connections", this.activeSseConnections);
+					res.writeHead(
+						200,
+						this.withInstanceHeaders({
+							"Content-Type": "text/event-stream; charset=utf-8",
+							"Cache-Control": "no-cache, no-transform",
+							Connection: "keep-alive",
+							"X-Accel-Buffering": "no",
+							"X-Request-Id": requestId,
+							...rateLimitHeaders,
+						}),
+					);
+					res.flushHeaders?.();
+					await mount.service.subscribeRunEvents({
+						userId: actor.userId,
+						runId,
+						afterEventId,
+						signal: abortController.signal,
+						onFrame: (frame) => {
+							if (!res.writableEnded && !res.destroyed) {
+								res.write(formatSseFrame(frame));
+							}
+						},
+					});
+					if (!res.writableEnded) {
+						res.end();
+					}
+				} catch (error) {
+					const normalized = normalizeSessionApiError(error);
+					if (!streamBegun) {
+						const errRes = toErrorResponse(normalized, requestId);
+						statusCode = errRes.status;
+						res.writeHead(errRes.status, this.withInstanceHeaders(errRes.headers));
+						res.end(errRes.body);
+					} else if (!res.writableEnded && !res.destroyed) {
+						res.write(
+							formatSseFrame({
+								event: "error",
+								data: {
+									code: normalized instanceof HttpApiError ? normalized.code : "INTERNAL_ERROR",
+									message: normalized instanceof Error ? normalized.message : String(normalized),
+									stop_reason: "error",
+								},
+							}),
+						);
 						res.end();
 					}
 				} finally {

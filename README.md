@@ -359,7 +359,17 @@ docker compose restart app
 curl -s "http://127.0.0.1:8080/api/v1/sessions/${SESSION_ID}/messages" \
   -H "Authorization: Bearer lc_demo_alice_key"
 
-# 8) Prometheus 指标与级联删除会话（同时删除 DB 记录与通道工作目录）
+# 8) 异步长任务（202 Accepted）与 SSE Last-Event-ID 断线续传
+RUN_ID=$(curl -s -X POST "http://127.0.0.1:8080/api/v1/sessions/${SESSION_ID}/runs" \
+  -H "Authorization: Bearer lc_demo_alice_key" \
+  -H "Content-Type: application/json" \
+  -d '{"content":"long async run with resume"}' \
+  | node -e "const j=JSON.parse(require('fs').readFileSync(0,'utf8'));console.log(j.data.run_id)")
+curl -s "http://127.0.0.1:8080/api/v1/runs/${RUN_ID}" -H "Authorization: Bearer lc_demo_alice_key"
+curl -N -H "Authorization: Bearer lc_demo_alice_key" -H "Last-Event-ID: 0" \
+  "http://127.0.0.1:8080/api/v1/runs/${RUN_ID}/events"
+
+# 9) Prometheus 指标与级联删除会话（同时删除 DB 记录与通道工作目录）
 curl -s http://127.0.0.1:8080/metrics -H "Authorization: Bearer lc_demo_ops_token"
 curl -s -X DELETE "http://127.0.0.1:8080/api/v1/sessions/${SESSION_ID}" \
   -H "Authorization: Bearer lc_demo_alice_key"

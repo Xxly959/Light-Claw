@@ -4150,6 +4150,37 @@ LightClaw 原有 `packages/lightclaw/Dockerfile` 仅是工具沙箱容器（Alpi
 - 所有测试基于离线 mock Feishu SDK、`python3` 附件读写脚本与本地 `@mariozechner/pi-ai` `faux` provider；未连接真实飞书线上环境或真实公网视觉大模型 API，线上生效仍需提交并合并部署且在飞书开放平台确认 `im:message.group_msg` 权限与发布状态。
 
 
+# 2026-12-05（十八）：第二阶段子项 2 — 异步长任务 Runs、事件持久化与 SSE `Last-Event-ID` 断线续传
+
+问题与动机：
+此前 HTTP 会话仅支持同步阻塞或单次断流即中止的 `POST /api/v1/sessions/:id/messages`：长耗时 Agent 任务受制于单个 HTTP 长连接超时与客户端断网重连限制，断线后无法续传中间增量与恢复查询终态结果。需要不引入外部 MQ/PubSub 的前提下，基于既有 MySQL / SQLite 存储落盘运行态与事件流水，统一同步与异步两条入口到同一执行路径，并支持租约过期中断判定与 `Last-Event-ID` 断线续传（含跨实例降级轮询）。
+
+核心实现与问题解决：
+1. **数据表与双驱动仓储（[004_async_runs.sql](file:///Users/x/Light-Claw/packages/lightclaw/migrations/mysql/004_async_runs.sql)、`sqlite-store.ts` schema v5、`mysql-store.ts`、`session-repository.ts`）**：
+   - 因 SQLite schema v1 已存在审计用 `run_events` 表，新表明确命名为 `session_runs`（`queued | running | completed | failed | aborted | interrupted`、`owner_instance_id`、`heartbeat_at`、`lease_expires_at`、`last_event_id`）与 `session_run_events`（`uk_session_run_events_run_event (run_id, event_id)`、`ON DELETE CASCADE`）。
+   - 实现 `createRun`、`getRunForUser`、`markRunRunning`、`renewRunLease`、`completeRun`、`appendRunEvent`（MySQL `FOR UPDATE` / SQLite `BEGIN IMMEDIATE` 分配严格递增 `event_id`）、`listRunEvents`、`markRunInterruptedIfLeaseExpired` 与 `markExpiredRunsInterrupted`（在原子事务内写入 `status='interrupted'` 并追加终态 `error` 事件）。
+2. **单一执行引擎、Delta 合并与断线续传（`http/session-service.ts`、`runtime.ts`）**：
+   - 将同步 `sendMessage` 与异步 `createRun` 统一收口到私有 `executeRun()` 管线，仅保留一套分布式锁、缓存失效、调度器获取、消息落库与计费路径。
+   - 新增 `RunEventPersister` 串行队列，按 `LIGHTCLAW_RUN_DELTA_FLUSH_CHARS`（默认 `32`）与 `LIGHTCLAW_RUN_DELTA_FLUSH_MS`（默认 `100 ms`）将碎小 token chunk 合并后再落库并推流，避免每 token 写库导致写放大；停机流程补充 `drainRuns()` 等待在途后台 run 收尾。
+   - `subscribeRunEvents()` 在 `activeRuns` 命中时先注册缓冲订阅再补读数据库历史、按递增 `cursorEventId` 去重切换到实时推流；客户端断开仅取消本地订阅而不取消后台 run；跨实例无本地 `activeRuns` 时按 `LIGHTCLAW_RUN_POLL_MS`（默认 `200 ms`）降级轮询数据库至终态；`getRun()` 与启动 `reconcileInterruptedSessions()` 对租约过期或单实例残留 run 自动标记 `interrupted`。
+3. **HTTP/SSE 接口与 OpenAPI 契约（`ops/server.ts`、`http/{protocol,schemas,openapi}.ts`、`config.ts`、`index.ts`）**：
+   - 新增 `POST /api/v1/sessions/:id/runs`（返回 `202` + `run_id`，支持带 `"runs"` 域隔离指纹的 `Idempotency-Key`）、`GET /api/v1/runs/:id`、`GET /api/v1/runs/:id/events`（输出 `id: <event_id>` 帧并解析 `Last-Event-ID` / `?last_event_id=`）；扩展 `normalizeHttpRoute` 与 `/openapi.json`。
+4. **测试问题排查与修正（[async-runs.test.ts](file:///Users/x/Light-Claw/packages/lightclaw/test/async-runs.test.ts)、[sqlite-store.test.ts](file:///Users/x/Light-Claw/packages/lightclaw/test/sqlite-store.test.ts)、[session-storage.test.ts](file:///Users/x/Light-Claw/packages/lightclaw/test/session-storage.test.ts)）**：
+   - 初次运行 `async-runs.test.ts` 中两项进程内 TCP/fetch 用例因 `test/offline-setup.ts` 禁用进程内 `Socket.prototype.connect` 与 `globalThis.fetch` 而触发 `Network disabled in LightClaw offline tests`；参照 `http-session-api.test.ts` 模式改为独立子进程（`execFileSync`）验证真实 TCP SSE 中途断流 + `Last-Event-ID` 重连续传及 `lightclaw_sse_active_connections` 归零，并通过 `app2.sessionService.subscribeRunEvents` + `app2.opsServer.handleRequest` 覆盖双实例跨节点 DB 轮询与 `Last-Event-ID` 回放。
+
+影响文件：
+- 新增：`packages/lightclaw/migrations/mysql/004_async_runs.sql`、`packages/lightclaw/test/async-runs.test.ts`
+- 修改：`.env.example`、`README.md`、`packages/lightclaw/CHANGELOG.md`、`docs/engineering-change-log.zh-CN.md`、`packages/lightclaw/docs/{database-schema,backend-architecture}.zh-CN.md`、`packages/lightclaw/src/{config,index,runtime}.ts`、`packages/lightclaw/src/http/{openapi,protocol,schemas,session-service}.ts`、`packages/lightclaw/src/ops/server.ts`、`packages/lightclaw/src/storage/{mysql-store,session-repository,sqlite-store}.ts`、`packages/lightclaw/test/{session-storage,sqlite-store}.test.ts`
+
+验证命令与观测结果：
+1. `cd packages/lightclaw && TMPDIR=/private/tmp npx tsx ../../node_modules/vitest/dist/cli.js --run test/sqlite-store.test.ts test/session-storage.test.ts test/http-protocol-auth.test.ts test/http-session-api.test.ts test/ops-server.test.ts test/redis-distributed.test.ts test/async-runs.test.ts test/feishu.test.ts`：退出码 `0`，`Test Files 8 passed (8)`、`Tests 61 passed (61)`。
+2. `npm run check`（仓库根目录）：退出码 `0`（Biome 检查 799 个文件、自动格式化 6 个文件、0 错误/0 警告，`tsgo --noEmit`、`check:browser-smoke` 与 `packages/web-ui`（73 + 3 文件）检查全部通过；已与前项飞书改动拆分为两笔独立本地 commit，未 push、未合并 `main`）。
+
+实际边界：
+- 本次验证基于本地 SQLite WAL、MySQL Mock 连接池及 `@mariozechner/pi-ai` `faux` 模型；尚未在运行中的独立 MySQL 8 容器执行 `004_async_runs.sql` 在线 DDL 或跑多实例实库长稳压测；跨实例订阅降级轮询依赖数据库读，延迟由 `LIGHTCLAW_RUN_POLL_MS` 决定。
+
+
+
 
 
 

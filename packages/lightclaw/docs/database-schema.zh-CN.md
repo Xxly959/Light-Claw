@@ -28,6 +28,8 @@ LightClaw 采用“**执行上下文文件 + 关系型外部历史/计费表**�
 ```mermaid
 erDiagram
     sessions ||--o{ messages : "session_id -> id (ON DELETE CASCADE)"
+    sessions ||--o{ session_runs : "session_id -> id (ON DELETE CASCADE)"
+    session_runs ||--o{ session_run_events : "run_id -> id (ON DELETE CASCADE)"
     schema_migrations {
         INT version PK
         VARCHAR filename
@@ -78,6 +80,35 @@ erDiagram
         DATETIME created_at
         DATETIME updated_at
     }
+    session_runs {
+        CHAR id PK "Run UUID (CHAR 36)"
+        CHAR session_id FK
+        VARCHAR user_id
+        VARCHAR request_id
+        MEDIUMTEXT input_content
+        ENUM status "queued | running | completed | failed | aborted | interrupted"
+        VARCHAR owner_instance_id
+        DATETIME heartbeat_at
+        DATETIME lease_expires_at
+        INT user_message_seq
+        INT assistant_message_seq
+        INT last_event_id "Per-run monotonic SSE Last-Event-ID"
+        VARCHAR stop_reason
+        VARCHAR error_code
+        TEXT error_message
+        DATETIME created_at
+        DATETIME started_at
+        DATETIME completed_at
+        DATETIME updated_at
+    }
+    session_run_events {
+        BIGINT id PK "AUTO_INCREMENT clustered PK"
+        CHAR run_id FK
+        INT event_id "Per-run monotonic id for Last-Event-ID"
+        ENUM event_type "start | delta | tool | done | error"
+        MEDIUMTEXT payload_json
+        DATETIME created_at
+    }
 ```
 
 ### 字段、主键与索引选型说明
@@ -97,7 +128,10 @@ erDiagram
 5. **会话 Fencing Token 字段（[003_session_fencing_token.sql](../migrations/mysql/003_session_fencing_token.sql)）**：
    - `sessions.last_fencing_token`（SQLite schema v4 同步添加）记录最近一次成功推进写库的 Redis 分布式锁单调递增令牌；
    - `appendMessage` 在 `SELECT ... FROM sessions WHERE id = ? AND user_id = ? FOR UPDATE`（或 SQLite `BEGIN IMMEDIATE`）事务内校验 `input.fencingToken < last_fencing_token` 时直接回滚并抛出 `StaleFencingTokenError`（HTTP `409 CONFLICT`），否则原子推进 `GREATEST(last_fencing_token, ?)`，从物理事务层面拦截锁过期后的旧持锁者迟到写入。
-6. **控制面辅助表（SQLite WAL）**：
+6. **异步长任务表与事件表（[004_async_runs.sql](../migrations/mysql/004_async_runs.sql)，SQLite schema v5）**：
+   - `session_runs` 记录每次推理任务（包含同步 `POST /messages` 与异步 `POST /sessions/:id/runs` 共享的唯一执行路径）的状态机（`queued -> running -> completed | failed | aborted | interrupted`）、归属实例 `owner_instance_id`、心跳 `heartbeat_at` 与租约 `lease_expires_at`，通过 `idx_session_runs_status_lease (status, lease_expires_at)` 加速超时中断识别；
+   - `session_run_events` 持久化合并后的事件流水（`start`、`delta`、`tool`、`done`、`error`），通过唯一键 `uk_session_run_events_run_event (run_id, event_id)` 保证单调递增与精确的 `Last-Event-ID > N` 断点扫描；外键均设 `ON DELETE CASCADE`，删除会话时自动级联清理。
+7. **控制面辅助表（SQLite WAL）**：
    - 本地制御面另保存 `tool_audit_events`、`run_events`、`inbox_ledger`、`channel_leases`、`archive_files`、`archive_chunks` / `archive_chunks_fts`（详见 [backend-architecture.zh-CN.md](./backend-architecture.zh-CN.md)）。
 
 ---

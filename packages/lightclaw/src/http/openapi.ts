@@ -1,10 +1,12 @@
 import {
+	CreateRunBodySchema,
 	CreateSessionBodySchema,
 	createSuccessEnvelopeSchema,
 	DeleteSessionDataSchema,
 	ErrorEnvelopeSchema,
 	MessageDtoSchema,
 	MessageListDataSchema,
+	RunDtoSchema,
 	SendMessageBodySchema,
 	SendMessageDataSchema,
 	SessionDtoSchema,
@@ -45,8 +47,10 @@ export function buildOpenApiDocument(options: OpenApiOptions = {}): Record<strin
 			schemas: {
 				CreateSessionBody: CreateSessionBodySchema,
 				SendMessageBody: SendMessageBodySchema,
+				CreateRunBody: CreateRunBodySchema,
 				Session: SessionDtoSchema,
 				Message: MessageDtoSchema,
+				Run: RunDtoSchema,
 				SessionListData: SessionListDataSchema,
 				MessageListData: MessageListDataSchema,
 				SendMessageData: SendMessageDataSchema,
@@ -269,6 +273,119 @@ export function buildOpenApiDocument(options: OpenApiOptions = {}): Record<strin
 						},
 						"429": {
 							description: "User token-bucket rate limit exceeded (check Retry-After header)",
+							content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } },
+						},
+					},
+				},
+			},
+			"/api/v1/sessions/{session_id}/runs": {
+				post: {
+					summary: "Create an asynchronous background run for a session (returns 202 Accepted with run_id)",
+					security: [{ bearerAuth: [] }, { apiKeyHeader: [] }],
+					parameters: [
+						{ name: "session_id", in: "path", required: true, schema: { type: "string" } },
+						{
+							name: "Idempotency-Key",
+							in: "header",
+							required: false,
+							description:
+								"Optional idempotency key (1-128 chars [A-Za-z0-9._:-]). Replays completed 202 run creation envelope.",
+							schema: { type: "string", minLength: 1, maxLength: 128 },
+						},
+					],
+					requestBody: {
+						required: true,
+						content: {
+							"application/json": {
+								schema: { $ref: "#/components/schemas/CreateRunBody" },
+							},
+						},
+					},
+					responses: {
+						"202": {
+							description: "Run accepted for asynchronous execution",
+							content: {
+								"application/json": {
+									schema: createSuccessEnvelopeSchema(RunDtoSchema),
+								},
+							},
+						},
+						"400": {
+							description: "Validation error or invalid Idempotency-Key",
+							content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } },
+						},
+						"404": {
+							description: "Session not found",
+							content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } },
+						},
+						"409": {
+							description: "Idempotency-Key is currently in_progress",
+							content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } },
+						},
+						"422": {
+							description: "Idempotency-Key reused with a different payload",
+							content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } },
+						},
+						"429": {
+							description: "User token-bucket rate limit exceeded (check Retry-After header)",
+							content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } },
+						},
+					},
+				},
+			},
+			"/api/v1/runs/{run_id}": {
+				get: {
+					summary: "Query run execution status, lease state, and linked message sequence numbers",
+					security: [{ bearerAuth: [] }, { apiKeyHeader: [] }],
+					parameters: [{ name: "run_id", in: "path", required: true, schema: { type: "string" } }],
+					responses: {
+						"200": {
+							description: "Run detail",
+							content: {
+								"application/json": {
+									schema: createSuccessEnvelopeSchema(RunDtoSchema),
+								},
+							},
+						},
+						"404": {
+							description: "Run not found or not owned by caller",
+							content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } },
+						},
+					},
+				},
+			},
+			"/api/v1/runs/{run_id}/events": {
+				get: {
+					summary: "Subscribe to persisted and live SSE events for a run (supports Last-Event-ID resume)",
+					security: [{ bearerAuth: [] }, { apiKeyHeader: [] }],
+					parameters: [
+						{ name: "run_id", in: "path", required: true, schema: { type: "string" } },
+						{
+							name: "Last-Event-ID",
+							in: "header",
+							required: false,
+							description: "Resume from events with event_id strictly greater than this non-negative integer",
+							schema: { type: "integer", minimum: 0 },
+						},
+						{
+							name: "last_event_id",
+							in: "query",
+							required: false,
+							description: "Query fallback for Last-Event-ID",
+							schema: { type: "integer", minimum: 0 },
+						},
+					],
+					responses: {
+						"200": {
+							description: "SSE stream with persistent id: <event_id> frames (start, delta, tool, done, error)",
+							content: { "text/event-stream": { schema: { type: "string" } } },
+						},
+						"400": {
+							description: "Invalid run_id or Last-Event-ID",
+							content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } },
+						},
+						"404": {
+							description: "Run not found or not owned by caller",
 							content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } },
 						},
 					},

@@ -39,7 +39,7 @@ describe("SqliteControlStore 存储、租约与 FTS5 检索", () => {
 		const store = new SqliteControlStore(dbPath);
 		expect(store.stats()).toMatchObject({
 			dbPath,
-			schemaVersion: 4,
+			schemaVersion: 5,
 			journalMode: "wal",
 		});
 		expect(statSync(dbPath).mode & 0o777).toBe(0o600);
@@ -47,7 +47,7 @@ describe("SqliteControlStore 存储、租约与 FTS5 检索", () => {
 
 		// 重复打开幂等迁移
 		const reopened = new SqliteControlStore(dbPath);
-		expect(reopened.stats().schemaVersion).toBe(4);
+		expect(reopened.stats().schemaVersion).toBe(5);
 		reopened.close();
 
 		const linkPath = join(root, "control", "link.sqlite");
@@ -249,6 +249,59 @@ describe("SqliteControlStore 存储、租约与 FTS5 检索", () => {
 		const hitsReplaced = searchColdArchive(scope, "唯一归档记录", 4, store);
 		expect(hitsReplaced).toHaveLength(1);
 		expect(hitsReplaced[0].excerpt).toContain("全新重建");
+		store.close();
+	});
+
+	it("支持 session_runs 与 session_run_events 持久化、自增 event_id 与租约过期中断", () => {
+		const root = tempRoot();
+		const store = new SqliteControlStore(join(root, "control", "runs.sqlite"));
+		const session = store.createSession({ userId: "alice", title: "runs" });
+		const t0 = new Date("2026-12-05T10:00:00.000Z");
+		const run = store.createRun({
+			sessionId: session.id,
+			userId: "alice",
+			requestId: "req-1",
+			inputContent: "hello",
+			ownerInstanceId: "inst-1",
+			leaseTtlMs: 2_000,
+			now: t0,
+		});
+		expect(run.status).toBe("queued");
+
+		expect(
+			store.markRunRunning({
+				runId: run.id,
+				ownerInstanceId: "inst-1",
+				userMessageSeq: 1,
+				leaseExpiresAt: new Date(t0.getTime() + 2_000),
+				now: t0,
+			}),
+		).toBe(true);
+
+		const e1 = store.appendRunEvent({
+			runId: run.id,
+			eventType: "start",
+			payloadJson: JSON.stringify({ request_id: "req-1" }),
+			now: t0,
+		});
+		const e2 = store.appendRunEvent({
+			runId: run.id,
+			eventType: "delta",
+			payloadJson: JSON.stringify({ text: "hi" }),
+			now: t0,
+		});
+		expect([e1.eventId, e2.eventId]).toEqual([1, 2]);
+		expect(store.listRunEvents(run.id, 1).map((e) => e.eventId)).toEqual([2]);
+
+		// 未过期前不触发中断，过期后写入 interrupted 状态并追加终态 error 事件
+		expect(store.markRunInterruptedIfLeaseExpired(run.id, new Date(t0.getTime() + 500))).toBeUndefined();
+		const interrupted = store.markRunInterruptedIfLeaseExpired(run.id, new Date(t0.getTime() + 3_000));
+		expect(interrupted?.status).toBe("interrupted");
+		expect(interrupted?.lastEventId).toBe(3);
+		const tailEvents = store.listRunEvents(run.id, 2);
+		expect(tailEvents).toHaveLength(1);
+		expect(tailEvents[0].eventType).toBe("error");
+		expect(tailEvents[0].payloadJson).toContain('"INTERRUPTED"');
 		store.close();
 	});
 });

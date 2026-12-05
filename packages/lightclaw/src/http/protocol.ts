@@ -6,6 +6,7 @@ export type HttpErrorCode =
 	| "UNAUTHORIZED"
 	| "FORBIDDEN"
 	| "SESSION_NOT_FOUND"
+	| "RUN_NOT_FOUND"
 	| "METHOD_NOT_ALLOWED"
 	| "CONFLICT"
 	| "PAYLOAD_TOO_LARGE"
@@ -157,22 +158,50 @@ function canonicalizeJsonValue(value: unknown, omitKeys?: ReadonlySet<string>): 
 	return value;
 }
 
+/** 解析 SSE 续传游标：优先读取 Last-Event-ID 请求头，其次读取 query 参数 last_event_id；默认为 0。 */
+export function extractLastEventId(
+	headers: Record<string, string | string[] | undefined>,
+	queryParam: string | null = null,
+): number {
+	const rawHeader = headers["last-event-id"];
+	const headerVal = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+	const candidate = headerVal?.trim() || queryParam?.trim() || "";
+	if (!candidate) return 0;
+	if (!/^\d{1,15}$/.test(candidate)) {
+		throw new HttpApiError(400, "INVALID_ARGUMENT", "Last-Event-ID 必须是非负整数");
+	}
+	const parsed = Number(candidate);
+	if (!Number.isSafeInteger(parsed) || parsed < 0) {
+		throw new HttpApiError(400, "INVALID_ARGUMENT", "Last-Event-ID 必须是非负整数");
+	}
+	return parsed;
+}
+
 /** 计算幂等请求指纹（刻意排除顶层 stream 字段，允许 JSON 与 SSE 跨格式重放）。 */
-export function computeIdempotencyRequestHash(sessionId: string, rawBody: string | undefined): string {
+export function computeIdempotencyRequestHash(sessionId: string, rawBody: string | undefined, scope?: string): string {
 	const text = rawBody?.trim() ? rawBody : "{}";
 	let payload: unknown;
 	try {
 		const parsed: unknown = JSON.parse(text);
 		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
 			payload = {
+				...(scope ? { scope } : {}),
 				session_id: sessionId,
 				body: canonicalizeJsonValue(parsed, new Set(["stream"])),
 			};
 		} else {
-			payload = { session_id: sessionId, raw_body: rawBody ?? "" };
+			payload = {
+				...(scope ? { scope } : {}),
+				session_id: sessionId,
+				raw_body: rawBody ?? "",
+			};
 		}
 	} catch {
-		payload = { session_id: sessionId, raw_body: rawBody ?? "" };
+		payload = {
+			...(scope ? { scope } : {}),
+			session_id: sessionId,
+			raw_body: rawBody ?? "",
+		};
 	}
 	return createHash("sha256").update(JSON.stringify(payload), "utf8").digest("hex");
 }

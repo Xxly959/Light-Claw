@@ -1,4 +1,86 @@
 export type MessageRole = "user" | "assistant" | "system" | "tool";
+export type SessionRunStatus = "queued" | "running" | "completed" | "failed" | "aborted" | "interrupted";
+export type SessionRunEventType = "start" | "delta" | "tool" | "done" | "error";
+
+export function isTerminalRunStatus(status: SessionRunStatus): boolean {
+	return status === "completed" || status === "failed" || status === "aborted" || status === "interrupted";
+}
+
+export interface SessionRunRecord {
+	id: string;
+	sessionId: string;
+	userId: string;
+	requestId: string;
+	inputContent: string;
+	status: SessionRunStatus;
+	ownerInstanceId: string;
+	heartbeatAt: string;
+	leaseExpiresAt: string;
+	userMessageSeq?: number;
+	assistantMessageSeq?: number;
+	lastEventId: number;
+	stopReason?: string;
+	errorCode?: string;
+	errorMessage?: string;
+	createdAt: string;
+	startedAt?: string;
+	completedAt?: string;
+	updatedAt: string;
+}
+
+export interface SessionRunEventRecord {
+	id: number;
+	runId: string;
+	eventId: number;
+	eventType: SessionRunEventType;
+	payloadJson: string;
+	createdAt: string;
+}
+
+export interface CreateSessionRunInput {
+	id?: string;
+	sessionId: string;
+	userId: string;
+	requestId: string;
+	inputContent: string;
+	ownerInstanceId: string;
+	leaseTtlMs: number;
+	now?: Date;
+}
+
+export interface MarkRunRunningInput {
+	runId: string;
+	ownerInstanceId: string;
+	userMessageSeq: number;
+	leaseExpiresAt: Date;
+	now?: Date;
+}
+
+export interface RenewRunLeaseInput {
+	runId: string;
+	ownerInstanceId: string;
+	leaseExpiresAt: Date;
+	now?: Date;
+}
+
+export interface CompleteSessionRunInput {
+	runId: string;
+	ownerInstanceId: string;
+	status: "completed" | "failed" | "aborted";
+	assistantMessageSeq?: number;
+	stopReason?: string;
+	errorCode?: string;
+	errorMessage?: string;
+	now?: Date;
+}
+
+export interface AppendSessionRunEventInput {
+	runId: string;
+	eventId?: number;
+	eventType: SessionRunEventType;
+	payloadJson: string;
+	now?: Date;
+}
 
 export interface SessionRecord {
 	id: string;
@@ -173,6 +255,15 @@ export interface SessionRepository {
 		fencingToken?: number,
 	): Promise<ReconciledInterruptedSession | undefined>;
 	reconcileInterruptedSessions(): Promise<ReconciledInterruptedSession[]>;
+	createRun(input: CreateSessionRunInput): Promise<SessionRunRecord>;
+	getRunForUser(runId: string, userId: string): Promise<SessionRunRecord | undefined>;
+	markRunRunning(input: MarkRunRunningInput): Promise<boolean>;
+	renewRunLease(input: RenewRunLeaseInput): Promise<boolean>;
+	completeRun(input: CompleteSessionRunInput): Promise<boolean>;
+	appendRunEvent(input: AppendSessionRunEventInput): Promise<SessionRunEventRecord>;
+	listRunEvents(runId: string, afterEventId: number, limit?: number): Promise<SessionRunEventRecord[]>;
+	markRunInterruptedIfLeaseExpired(runId: string, now?: Date): Promise<SessionRunRecord | undefined>;
+	markExpiredRunsInterrupted(now?: Date, options?: { includeUnexpired?: boolean }): Promise<SessionRunRecord[]>;
 	getPoolMetrics?(): MysqlPoolMetricsSnapshot;
 	healthCheck(): Promise<SessionRepositoryHealth>;
 	close(): Promise<void>;

@@ -5,10 +5,13 @@ import { fileURLToPath } from "node:url";
 import { createPool, type PoolOptions } from "mysql2/promise";
 import {
 	type AppendMessageInput,
+	type AppendSessionRunEventInput,
 	type BeginIdempotencyInput,
 	type BeginIdempotencyResult,
 	type CompleteIdempotencyInput,
+	type CompleteSessionRunInput,
 	type CreateSessionInput,
+	type CreateSessionRunInput,
 	type CursorPage,
 	decodeMessageCursor,
 	decodeSessionCursor,
@@ -16,6 +19,8 @@ import {
 	encodeSessionCursor,
 	INTERRUPTED_MESSAGE_CONTENT,
 	type InterruptedSessionCandidate,
+	isTerminalRunStatus,
+	type MarkRunRunningInput,
 	type MessageRecord,
 	type MessageRole,
 	type MysqlPoolMetricsSnapshot,
@@ -23,9 +28,14 @@ import {
 	type ReconciledInterruptedSession,
 	type ReleaseIdempotencyInput,
 	type RenewIdempotencyLeaseInput,
+	type RenewRunLeaseInput,
 	type SessionRecord,
 	type SessionRepository,
 	type SessionRepositoryHealth,
+	type SessionRunEventRecord,
+	type SessionRunEventType,
+	type SessionRunRecord,
+	type SessionRunStatus,
 	StaleFencingTokenError,
 } from "./session-repository.js";
 
@@ -102,6 +112,21 @@ function asNumber(value: unknown): number {
 	return 0;
 }
 
+function asOptionalNumber(value: unknown): number | undefined {
+	if (value === null || value === undefined) return undefined;
+	if (typeof value === "number" && Number.isFinite(value)) return value;
+	if (typeof value === "string" && value.trim()) {
+		const parsed = Number(value);
+		if (Number.isFinite(parsed)) return parsed;
+	}
+	return undefined;
+}
+
+function toOptionalIsoTimestamp(value: unknown): string | undefined {
+	if (value === null || value === undefined) return undefined;
+	return toIsoTimestamp(value);
+}
+
 function mapSessionRow(row: Record<string, unknown>): SessionRecord {
 	return {
 		id: asString(row.id),
@@ -138,6 +163,60 @@ function mapMessageRow(row: Record<string, unknown>): MessageRecord {
 		outputTokens: asNumber(row.output_tokens),
 		costUsd: Number(asNumber(row.cost_usd).toFixed(6)),
 		...(asOptionalString(row.stop_reason) ? { stopReason: asOptionalString(row.stop_reason) } : {}),
+		createdAt: toIsoTimestamp(row.created_at),
+	};
+}
+
+function mapSessionRunRow(row: Record<string, unknown>): SessionRunRecord {
+	const statusRaw = asString(row.status);
+	const status: SessionRunStatus =
+		statusRaw === "queued" ||
+		statusRaw === "running" ||
+		statusRaw === "completed" ||
+		statusRaw === "failed" ||
+		statusRaw === "aborted" ||
+		statusRaw === "interrupted"
+			? statusRaw
+			: "interrupted";
+	const userMsgSeq = asOptionalNumber(row.user_message_seq);
+	const assistantMsgSeq = asOptionalNumber(row.assistant_message_seq);
+	const startedAt = toOptionalIsoTimestamp(row.started_at);
+	const completedAt = toOptionalIsoTimestamp(row.completed_at);
+	return {
+		id: asString(row.id),
+		sessionId: asString(row.session_id),
+		userId: asString(row.user_id),
+		requestId: asString(row.request_id),
+		inputContent: asString(row.input_content),
+		status,
+		ownerInstanceId: asString(row.owner_instance_id),
+		heartbeatAt: toIsoTimestamp(row.heartbeat_at),
+		leaseExpiresAt: toIsoTimestamp(row.lease_expires_at),
+		...(userMsgSeq !== undefined ? { userMessageSeq: userMsgSeq } : {}),
+		...(assistantMsgSeq !== undefined ? { assistantMessageSeq: assistantMsgSeq } : {}),
+		lastEventId: asNumber(row.last_event_id),
+		...(asOptionalString(row.stop_reason) ? { stopReason: asOptionalString(row.stop_reason) } : {}),
+		...(asOptionalString(row.error_code) ? { errorCode: asOptionalString(row.error_code) } : {}),
+		...(asOptionalString(row.error_message) ? { errorMessage: asOptionalString(row.error_message) } : {}),
+		createdAt: toIsoTimestamp(row.created_at),
+		...(startedAt ? { startedAt } : {}),
+		...(completedAt ? { completedAt } : {}),
+		updatedAt: toIsoTimestamp(row.updated_at),
+	};
+}
+
+function mapSessionRunEventRow(row: Record<string, unknown>): SessionRunEventRecord {
+	const typeRaw = asString(row.event_type);
+	const eventType: SessionRunEventType =
+		typeRaw === "start" || typeRaw === "delta" || typeRaw === "tool" || typeRaw === "done" || typeRaw === "error"
+			? typeRaw
+			: "error";
+	return {
+		id: asNumber(row.id),
+		runId: asString(row.run_id),
+		eventId: asNumber(row.event_id),
+		eventType,
+		payloadJson: asString(row.payload_json),
 		createdAt: toIsoTimestamp(row.created_at),
 	};
 }
@@ -888,6 +967,287 @@ export class MysqlSessionRepository implements SessionRepository {
 		return reconciled;
 	}
 
+	async createRun(input: CreateSessionRunInput): Promise<SessionRunRecord> {
+		this.assertOpen();
+		const now = input.now ?? new Date();
+		const leaseExpiresAt = new Date(now.getTime() + Math.max(500, input.leaseTtlMs));
+		const id = input.id?.trim() || randomUUID();
+		await this.pool.execute(
+			`INSERT INTO session_runs (
+				id, session_id, user_id, request_id, input_content,
+				status, owner_instance_id, heartbeat_at, lease_expires_at,
+				last_event_id, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, 0, ?, ?)`,
+			[
+				id,
+				input.sessionId,
+				input.userId,
+				input.requestId,
+				input.inputContent,
+				input.ownerInstanceId,
+				now,
+				leaseExpiresAt,
+				now,
+				now,
+			],
+		);
+		const nowIso = now.toISOString();
+		return {
+			id,
+			sessionId: input.sessionId,
+			userId: input.userId,
+			requestId: input.requestId,
+			inputContent: input.inputContent,
+			status: "queued",
+			ownerInstanceId: input.ownerInstanceId,
+			heartbeatAt: nowIso,
+			leaseExpiresAt: leaseExpiresAt.toISOString(),
+			lastEventId: 0,
+			createdAt: nowIso,
+			updatedAt: nowIso,
+		};
+	}
+
+	async getRunForUser(runId: string, userId: string): Promise<SessionRunRecord | undefined> {
+		this.assertOpen();
+		const [rowsRaw] = await this.pool.execute(
+			`SELECT id, session_id, user_id, request_id, input_content,
+				status, owner_instance_id, heartbeat_at, lease_expires_at,
+				user_message_seq, assistant_message_seq, last_event_id,
+				stop_reason, error_code, error_message,
+				created_at, started_at, completed_at, updated_at
+			FROM session_runs
+			WHERE id = ? AND user_id = ? LIMIT 1`,
+			[runId, userId],
+		);
+		const rows = asRows(rowsRaw);
+		return rows.length > 0 ? mapSessionRunRow(rows[0]) : undefined;
+	}
+
+	async markRunRunning(input: MarkRunRunningInput): Promise<boolean> {
+		this.assertOpen();
+		const now = input.now ?? new Date();
+		const [resRaw] = await this.pool.execute(
+			`UPDATE session_runs
+			SET status = 'running', user_message_seq = ?, heartbeat_at = ?, lease_expires_at = ?,
+				started_at = COALESCE(started_at, ?), updated_at = ?
+			WHERE id = ? AND owner_instance_id = ? AND status IN ('queued', 'running')`,
+			[input.userMessageSeq, now, input.leaseExpiresAt, now, now, input.runId, input.ownerInstanceId],
+		);
+		return (asHeader(resRaw).affectedRows ?? 0) === 1;
+	}
+
+	async renewRunLease(input: RenewRunLeaseInput): Promise<boolean> {
+		this.assertOpen();
+		const now = input.now ?? new Date();
+		const [resRaw] = await this.pool.execute(
+			`UPDATE session_runs
+			SET heartbeat_at = ?, lease_expires_at = ?, updated_at = ?
+			WHERE id = ? AND owner_instance_id = ? AND status IN ('queued', 'running')`,
+			[now, input.leaseExpiresAt, now, input.runId, input.ownerInstanceId],
+		);
+		return (asHeader(resRaw).affectedRows ?? 0) === 1;
+	}
+
+	async completeRun(input: CompleteSessionRunInput): Promise<boolean> {
+		this.assertOpen();
+		const now = input.now ?? new Date();
+		const [resRaw] = await this.pool.execute(
+			`UPDATE session_runs
+			SET status = ?, assistant_message_seq = COALESCE(?, assistant_message_seq),
+				stop_reason = ?, error_code = ?, error_message = ?,
+				completed_at = ?, updated_at = ?
+			WHERE id = ? AND owner_instance_id = ? AND status IN ('queued', 'running')`,
+			[
+				input.status,
+				input.assistantMessageSeq ?? null,
+				input.stopReason ?? null,
+				input.errorCode ?? null,
+				input.errorMessage ?? null,
+				now,
+				now,
+				input.runId,
+				input.ownerInstanceId,
+			],
+		);
+		return (asHeader(resRaw).affectedRows ?? 0) === 1;
+	}
+
+	async appendRunEvent(input: AppendSessionRunEventInput): Promise<SessionRunEventRecord> {
+		this.assertOpen();
+		const now = input.now ?? new Date();
+		const conn = await this.pool.getConnection();
+		try {
+			await conn.beginTransaction();
+			const [runRowsRaw] = await conn.execute("SELECT last_event_id FROM session_runs WHERE id = ? FOR UPDATE", [
+				input.runId,
+			]);
+			const runRows = asRows(runRowsRaw);
+			if (runRows.length === 0) {
+				await conn.rollback();
+				throw new Error(`Run ${input.runId} not found`);
+			}
+			const currentLast = asNumber(runRows[0].last_event_id);
+			const nextEventId = input.eventId ?? currentLast + 1;
+			const [insertRaw] = await conn.execute(
+				`INSERT INTO session_run_events (run_id, event_id, event_type, payload_json, created_at)
+				VALUES (?, ?, ?, ?, ?)`,
+				[input.runId, nextEventId, input.eventType, input.payloadJson, now],
+			);
+			await conn.execute(
+				"UPDATE session_runs SET last_event_id = GREATEST(last_event_id, ?), updated_at = ? WHERE id = ?",
+				[nextEventId, now, input.runId],
+			);
+			await conn.commit();
+			return {
+				id: asHeader(insertRaw).insertId ?? nextEventId,
+				runId: input.runId,
+				eventId: nextEventId,
+				eventType: input.eventType,
+				payloadJson: input.payloadJson,
+				createdAt: now.toISOString(),
+			};
+		} catch (error) {
+			try {
+				await conn.rollback();
+			} catch {}
+			throw error;
+		} finally {
+			conn.release();
+		}
+	}
+
+	async listRunEvents(runId: string, afterEventId: number, limit = 200): Promise<SessionRunEventRecord[]> {
+		this.assertOpen();
+		const cappedLimit = Math.min(Math.max(1, Math.trunc(limit)), 1000);
+		const [rowsRaw] = await this.pool.execute(
+			`SELECT id, run_id, event_id, event_type, payload_json, created_at
+			FROM session_run_events
+			WHERE run_id = ? AND event_id > ?
+			ORDER BY event_id ASC
+			LIMIT ${cappedLimit}`,
+			[runId, Math.max(0, Math.trunc(afterEventId))],
+		);
+		return asRows(rowsRaw).map(mapSessionRunEventRow);
+	}
+
+	private async interruptRunTx(
+		runId: string,
+		now: Date,
+		requireExpired: boolean,
+	): Promise<SessionRunRecord | undefined> {
+		const conn = await this.pool.getConnection();
+		try {
+			await conn.beginTransaction();
+			const [rowsRaw] = await conn.execute(
+				`SELECT id, session_id, user_id, request_id, input_content,
+					status, owner_instance_id, heartbeat_at, lease_expires_at,
+					user_message_seq, assistant_message_seq, last_event_id,
+					stop_reason, error_code, error_message,
+					created_at, started_at, completed_at, updated_at
+				FROM session_runs WHERE id = ? FOR UPDATE`,
+				[runId],
+			);
+			const rows = asRows(rowsRaw);
+			if (rows.length === 0) {
+				await conn.rollback();
+				return undefined;
+			}
+			const existing = mapSessionRunRow(rows[0]);
+			if (isTerminalRunStatus(existing.status)) {
+				await conn.rollback();
+				return undefined;
+			}
+			if (requireExpired) {
+				const leaseMs = Date.parse(existing.leaseExpiresAt);
+				if (Number.isFinite(leaseMs) && leaseMs > now.getTime()) {
+					await conn.rollback();
+					return undefined;
+				}
+			}
+			const nextEventId = existing.lastEventId + 1;
+			const errorCode = "INTERRUPTED";
+			const errorMessage = "run interrupted by unexpected process exit";
+			const stopReason = "interrupted";
+			await conn.execute(
+				`UPDATE session_runs
+				SET status = 'interrupted', stop_reason = ?, error_code = ?, error_message = ?,
+					last_event_id = ?, completed_at = ?, updated_at = ?
+				WHERE id = ? AND status IN ('queued', 'running')`,
+				[stopReason, errorCode, errorMessage, nextEventId, now, now, runId],
+			);
+			await conn.execute(
+				`INSERT INTO session_run_events (run_id, event_id, event_type, payload_json, created_at)
+				VALUES (?, ?, 'error', ?, ?)`,
+				[
+					runId,
+					nextEventId,
+					JSON.stringify({ code: errorCode, message: errorMessage, stop_reason: stopReason }),
+					now,
+				],
+			);
+			await conn.commit();
+			const nowIso = now.toISOString();
+			return {
+				...existing,
+				status: "interrupted",
+				lastEventId: nextEventId,
+				stopReason,
+				errorCode,
+				errorMessage,
+				completedAt: nowIso,
+				updatedAt: nowIso,
+			};
+		} catch (error) {
+			try {
+				await conn.rollback();
+			} catch {}
+			throw error;
+		} finally {
+			conn.release();
+		}
+	}
+
+	async markRunInterruptedIfLeaseExpired(
+		runId: string,
+		now: Date = new Date(),
+	): Promise<SessionRunRecord | undefined> {
+		this.assertOpen();
+		return await this.interruptRunTx(runId, now, true);
+	}
+
+	async markExpiredRunsInterrupted(
+		now: Date = new Date(),
+		options: { includeUnexpired?: boolean } = {},
+	): Promise<SessionRunRecord[]> {
+		this.assertOpen();
+		const [rowsRaw] = await this.pool.query(
+			`SELECT id, lease_expires_at
+			FROM session_runs
+			WHERE status IN ('queued', 'running')
+			ORDER BY created_at ASC`,
+		);
+		const requireExpired = options.includeUnexpired !== true;
+		const nowMs = now.getTime();
+		const interrupted: SessionRunRecord[] = [];
+		for (const row of asRows(rowsRaw)) {
+			const id = asString(row.id);
+			if (!id) continue;
+			if (requireExpired) {
+				const leaseMs = Date.parse(toIsoTimestamp(row.lease_expires_at));
+				if (Number.isFinite(leaseMs) && leaseMs > nowMs) continue;
+			}
+			const updated = await this.interruptRunTx(id, now, requireExpired);
+			if (updated) interrupted.push(updated);
+		}
+		return interrupted;
+	}
+
+	async analyzeTables(): Promise<void> {
+		this.assertOpen();
+		await this.pool.query("ANALYZE TABLE sessions, messages, idempotency_keys, session_runs, session_run_events");
+	}
+
 	async healthCheck(): Promise<SessionRepositoryHealth> {
 		if (this.closed) {
 			return { driver: "mysql", ok: false, detail: { reason: "closed" } };
@@ -923,11 +1283,6 @@ export class MysqlSessionRepository implements SessionRepository {
 		return asRows(rowsRaw)
 			.map((row) => asString(row.EXPLAIN))
 			.join("\n");
-	}
-
-	async analyzeTables(): Promise<void> {
-		this.assertOpen();
-		await this.pool.query("ANALYZE TABLE sessions, messages, idempotency_keys");
 	}
 
 	async close(): Promise<void> {
