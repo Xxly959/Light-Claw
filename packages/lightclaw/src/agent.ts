@@ -27,6 +27,7 @@ import { dirname, join, resolve } from "path";
 import { attachmentPathForChannel, readChannelAttachment } from "./attachments.js";
 import { CriticalAuditError } from "./audit/storage.js";
 import { appendToolAuditEvent, classifyToolError, extractExitCode, writeToolPayload } from "./audit/tool-audit.js";
+import type { ProviderGovernor } from "./concurrency/rate-limiter.js";
 import { featureEnabled, type LightClawConfig } from "./config.js";
 import { createLightClawSettingsManager, syncLogToSessionManager } from "./context.js";
 import type { GoalStore } from "./goals/store.js";
@@ -37,6 +38,7 @@ import { MemoryRetrievalTracker } from "./memory/search.js";
 import { getMemory, loadLightClawSkills, writeWorkspaceGuide } from "./memory-loader.js";
 import { createRoutedStream, ModelRouter } from "./model-router.js";
 import { appendAuditEvent } from "./observability.js";
+import type { MetricsRegistry } from "./ops/metrics.js";
 import type { ApprovalStore } from "./policy/approvals.js";
 import {
 	type ChannelGrant,
@@ -56,7 +58,7 @@ import {
 	hasReportedUsage,
 	parseModelPricingJson,
 } from "./pricing.js";
-import { buildSystemPrompt, buildWorkspaceGuide } from "./prompt-builder.js";
+import { buildSystemPrompt, buildWorkspaceGuide, type PromptMcpToolEntry } from "./prompt-builder.js";
 import { boundedRedactedText, diagnosticText } from "./redaction.js";
 import { assertContextCapacity, writePromptDiagnostic } from "./resource-policy.js";
 import {
@@ -68,6 +70,7 @@ import {
 	type RunMessageQueue,
 } from "./run-presenter.js";
 import { createExecutor, type Executor, type SandboxConfig, type ToolArchiveConfig } from "./sandbox.js";
+import type { SqliteControlStore } from "./storage/sqlite-store.js";
 import type { ChannelStore } from "./store.js";
 import { type ActiveSpan, SpanRecorder } from "./telemetry/spans.js";
 import { OperationTimeoutError, withTimedChatContext } from "./timeouts.js";
@@ -114,11 +117,17 @@ export interface AgentRunnerOverrides {
 	inMemoryState?: boolean;
 	executor?: Executor;
 	model?: Model<Api>;
+	fallbackModels?: Model<Api>[];
 	tools?: AgentTool[];
+	mcpTools?: AgentTool[];
 	apiKey?: string;
 	quiet?: boolean;
 	/** 审批票据存储；缺省时审批类裁决一律拒绝，避免无票据放行。 */
 	approvals?: ApprovalStore;
+	sqliteStore?: SqliteControlStore;
+	sharedModelRouters?: Map<string, ModelRouter>;
+	providerGovernor?: ProviderGovernor;
+	metrics?: MetricsRegistry;
 }
 
 /** 一次工具调用的裁决痕迹，供审批票据与审计落盘使用。 */
@@ -266,12 +275,19 @@ export function createAgentRunner(
 	const executor =
 		overrides.executor ?? createExecutor(sandboxConfig, config.bashTimeoutSeconds ?? 120, archiveConfig);
 	const primaryModel = overrides.model ?? resolveModel(config);
-	const fallbackModels: Model<Api>[] = overrides.model
-		? []
-		: (config.modelFallbacks ?? []).map((entry) =>
-				resolveModelRef(entry.provider, entry.id, config.openaiBaseUrl, config.modelsFile),
-			);
-	const modelRouter = new ModelRouter({ primary: primaryModel, fallbacks: fallbackModels });
+	const fallbackModels: Model<Api>[] = overrides.fallbackModels
+		? [...overrides.fallbackModels]
+		: overrides.model
+			? []
+			: (config.modelFallbacks ?? []).map((entry) =>
+					resolveModelRef(entry.provider, entry.id, config.openaiBaseUrl, config.modelsFile),
+				);
+	const routerKey = `${primaryModel.provider}/${primaryModel.id}::${fallbackModels.map((m) => `${m.provider}/${m.id}`).join(",")}`;
+	let modelRouter = overrides.sharedModelRouters?.get(routerKey);
+	if (!modelRouter) {
+		modelRouter = new ModelRouter({ primary: primaryModel, fallbacks: fallbackModels });
+		overrides.sharedModelRouters?.set(routerKey, modelRouter);
+	}
 	const model = modelRouter.current();
 	const pricingOverrides = parseModelPricingJson(config.modelPricingJson);
 	// 审计写宿主路径；workspacePath 在 Docker 下是容器内路径，不能用于落盘。
@@ -305,7 +321,7 @@ export function createAgentRunner(
 	let verificationCommandCount = 0;
 
 	// Create tools
-	const allTools =
+	const baseTools =
 		overrides.tools ??
 		createLightClawTools(
 			executor,
@@ -333,29 +349,57 @@ export function createAgentRunner(
 				};
 			},
 			archiveConfig,
-			{ scope: memoryScope, tracker: memoryTracker },
+			{ scope: memoryScope, tracker: memoryTracker, sqliteStore: overrides.sqliteStore },
 		);
+	const allTools: AgentTool[] = [...baseTools];
+	const existingToolNames = new Set(allTools.map((tool) => tool.name));
+	for (const mcpTool of overrides.mcpTools ?? []) {
+		if (existingToolNames.has(mcpTool.name)) {
+			throw new Error(`MCP 工具名与已有工具冲突：${mcpTool.name}`);
+		}
+		existingToolNames.add(mcpTool.name);
+		allTools.push(mcpTool);
+	}
 
 	const tools = featureEnabled(config, "goals") ? allTools : allTools.filter((tool) => !tool.name.startsWith("goal_"));
 	const memoryFeatures = new Set(process.env.MEMORY_FEATURES?.split(",").map((feature) => feature.trim()));
 	const hasMemorySearch = tools.some((tool) => tool.name === "memory_search");
 	const hasMemoryLint = tools.some((tool) => tool.name === "memory_lint");
+	const hasMemoryUpsert = tools.some((tool) => tool.name === "memory_upsert");
 	const memoryGuidance =
-		hasMemorySearch || hasMemoryLint || memoryFeatures.has("i7")
-			? { searchAvailable: hasMemorySearch, lintAvailable: hasMemoryLint }
+		hasMemorySearch || hasMemoryLint || hasMemoryUpsert || memoryFeatures.has("i7")
+			? { searchAvailable: hasMemorySearch, lintAvailable: hasMemoryLint, upsertAvailable: hasMemoryUpsert }
 			: undefined;
 
 	// 扩展工具可在自身声明能力；未声明时回落到注册表，两者都没有则拒绝执行。
 	const toolCapabilityMap = new Map<string, readonly ToolCapability[]>();
+	const toolApprovalReasonsMap = new Map<string, readonly string[]>();
 	for (const tool of tools) {
 		const declared = (tool as { capabilities?: readonly ToolCapability[] }).capabilities;
 		if (declared) toolCapabilityMap.set(tool.name, declared);
+		const approvalReasons = (tool as { approvalReasons?: readonly string[] }).approvalReasons;
+		if (approvalReasons && approvalReasons.length > 0) toolApprovalReasonsMap.set(tool.name, approvalReasons);
+	}
+
+	function extractMcpPromptEntries(candidateTools: readonly AgentTool[]): PromptMcpToolEntry[] {
+		const entries: PromptMcpToolEntry[] = [];
+		for (const tool of candidateTools) {
+			const meta = (tool as { mcpMeta?: { readOnlyAllowlisted?: unknown } }).mcpMeta;
+			if (!meta && !tool.name.startsWith("mcp__")) continue;
+			entries.push({
+				name: tool.name,
+				description: tool.description,
+				readOnlyAllowlisted: meta?.readOnlyAllowlisted === true,
+			});
+		}
+		return entries;
 	}
 
 	// Initial system prompt (will be updated each run with fresh memory/channels/users/skills)
 	const memory = getMemory(channelDir, channelIsolated);
 	const skills = loadLightClawSkills(channelDir, workspacePath);
 	let capabilities: string | undefined;
+	const initialToolNames = new Set(tools.map((tool) => tool.name));
 	let systemPrompt = buildSystemPrompt(
 		workspacePath,
 		channelId,
@@ -371,6 +415,8 @@ export function createAgentRunner(
 		featureEnabled(config, "goals"),
 		channelIsolated,
 		memoryGuidance,
+		initialToolNames,
+		extractMcpPromptEntries(tools),
 	);
 
 	// Create session manager and settings manager
@@ -386,8 +432,12 @@ export function createAgentRunner(
 	const authStorage = overrides.inMemoryState
 		? AuthStorage.inMemory()
 		: AuthStorage.create(join(homedir(), ".pi", "lightclaw", "auth.json"));
-	if (overrides.apiKey !== undefined) authStorage.setRuntimeApiKey(model.provider, overrides.apiKey);
-	else if (config.modelsFile && config.openaiBaseUrl && process.env.OPENAI_API_KEY) {
+	if (overrides.apiKey !== undefined) {
+		authStorage.setRuntimeApiKey(primaryModel.provider, overrides.apiKey);
+		for (const fallback of fallbackModels) {
+			authStorage.setRuntimeApiKey(fallback.provider, overrides.apiKey);
+		}
+	} else if (config.modelsFile && config.openaiBaseUrl && process.env.OPENAI_API_KEY) {
 		// Explicit gateway credentials belong to the primary provider, never its fallbacks.
 		authStorage.setRuntimeApiKey(model.provider, process.env.OPENAI_API_KEY);
 	}
@@ -454,9 +504,24 @@ export function createAgentRunner(
 	let usageIncomplete = false;
 	const routedStream = createRoutedStream({
 		router: modelRouter,
+		governor: overrides.providerGovernor,
 		getApiKey: (provider) => resolveApiKey(authStorage, provider),
 		timeoutMs: config.modelAttemptTimeoutMs ?? 120_000,
 		dispatch: (attempt, context, options) => streamModel(attempt, context, options),
+		onAttemptMetrics: (attempt) => {
+			overrides.metrics?.incCounter("lightclaw_model_attempts_total", {
+				provider: attempt.provider,
+				model: attempt.model,
+				status: attempt.status,
+			});
+			if (attempt.usage?.cost.total) {
+				overrides.metrics?.incCounter(
+					"lightclaw_model_cost_usd_total",
+					{ provider: attempt.provider, model: attempt.model },
+					attempt.usage.cost.total,
+				);
+			}
+		},
 		onAttempt: (attempt) => {
 			if (!attempt.usage) usageIncomplete = true;
 			if (attempt.fallback && attempt.usage) {
@@ -538,6 +603,7 @@ export function createAgentRunner(
 		queue: null as RunMessageQueue | null,
 		pendingTools: new Map<string, { toolName: string; args: unknown; startTime: number; span?: ActiveSpan }>(),
 		decisions: new Map<string, PolicyTrace>(),
+		blockedToolCallIds: new Set<string>(),
 		runSpan: null as ActiveSpan | null,
 		totalUsage: {
 			input: 0,
@@ -564,6 +630,12 @@ export function createAgentRunner(
 		}
 	};
 	const recordBlockedCall = (toolCallId: string, trace: PolicyTrace, toolName: string): void => {
+		runState.blockedToolCallIds.add(toolCallId);
+		overrides.metrics?.incCounter("lightclaw_tool_calls_total", {
+			tool: toolName,
+			decision: trace.decision,
+			outcome: "blocked",
+		});
 		recordToolAudit(workspaceHostDir, {
 			runId: runState.runId,
 			channelId,
@@ -610,6 +682,7 @@ export function createAgentRunner(
 						grant: channelGrant,
 						channelId,
 						capabilities: toolCapabilityMap.get(toolName),
+						approvalReasons: toolApprovalReasonsMap.get(toolName),
 						approvals: overrides.approvals,
 					}),
 					trust,
@@ -738,7 +811,9 @@ export function createAgentRunner(
 		if (event.type === "tool_execution_start") {
 			runState.toolCalls++;
 			const agentEvent = event as AgentEvent & { type: "tool_execution_start" };
-			const args = agentEvent.args as { label?: string };
+			const args = (agentEvent.args && typeof agentEvent.args === "object" ? agentEvent.args : {}) as {
+				label?: string;
+			};
 			const label = args.label || agentEvent.toolName;
 
 			pendingTools.set(agentEvent.toolCallId, {
@@ -780,6 +855,18 @@ export function createAgentRunner(
 			// 摘要通道始终写入：即使策略关闭，也保留"做了什么"的可追溯记录。
 			const trace = runState.decisions.get(agentEvent.toolCallId);
 			runState.decisions.delete(agentEvent.toolCallId);
+			const wasBlocked = runState.blockedToolCallIds.delete(agentEvent.toolCallId);
+			const toolOutcome = agentEvent.isError ? "error" : "ok";
+			if (!wasBlocked) {
+				overrides.metrics?.incCounter("lightclaw_tool_calls_total", {
+					tool: agentEvent.toolName,
+					decision: trace?.decision ?? "allow",
+					outcome: toolOutcome,
+				});
+				overrides.metrics?.observeHistogram("lightclaw_tool_duration_seconds", durationMs / 1000, {
+					tool: agentEvent.toolName,
+				});
+			}
 			recordToolAudit(workspaceHostDir, {
 				runId: runState.runId,
 				channelId,
@@ -1016,6 +1103,8 @@ export function createAgentRunner(
 					buildWorkspaceGuide(workspacePath, channelId, channelIsolated),
 					!memoryFeatures.has("no-i4"),
 				);
+				const activeGoal = featureEnabled(config, "goals") && goalStore.get()?.status === "active";
+				const activeTools = tools.filter((tool) => activeGoal || !tool.name.startsWith("goal_"));
 				systemPrompt = buildSystemPrompt(
 					workspacePath,
 					channelId,
@@ -1031,11 +1120,10 @@ export function createAgentRunner(
 					featureEnabled(config, "goals"),
 					channelIsolated,
 					memoryGuidance,
+					new Set(activeTools.map((tool) => tool.name)),
+					extractMcpPromptEntries(activeTools),
 				);
-				const activeGoal = featureEnabled(config, "goals") && goalStore.get()?.status === "active";
-				session.setActiveToolsByName(
-					tools.filter((tool) => activeGoal || !tool.name.startsWith("goal_")).map((tool) => tool.name),
-				);
+				session.setActiveToolsByName(activeTools.map((tool) => tool.name));
 
 				// Reset per-run state
 				runState.ctx = ctx;
@@ -1046,6 +1134,7 @@ export function createAgentRunner(
 				};
 				runState.pendingTools.clear();
 				runState.decisions.clear();
+				runState.blockedToolCallIds.clear();
 				memoryTracker.reset();
 				runState.runId = randomUUID();
 				runState.runSpan = spans.begin("run", { attributes: { channel: channelId } });
@@ -1247,12 +1336,17 @@ export function createAgentRunner(
 					throw new CriticalAuditError("Critical audit failed; reconcile interrupted work", {
 						cause: auditFailure,
 					});
+				const runDurationMs = Date.now() - startedAt;
+				overrides.metrics?.incCounter("lightclaw_runs_total", { stop_reason: runState.stopReason });
+				overrides.metrics?.observeHistogram("lightclaw_run_duration_seconds", runDurationMs / 1000, {
+					stop_reason: runState.stopReason,
+				});
 				return {
 					stopReason: runState.stopReason,
 					errorMessage: runState.errorMessage,
 					budgetReason,
 					deliveryError,
-					durationMs: Date.now() - startedAt,
+					durationMs: runDurationMs,
 					toolCalls: runState.toolCalls,
 					verificationCommandCount,
 					toolErrors: runState.toolErrors,

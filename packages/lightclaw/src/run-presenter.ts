@@ -41,7 +41,8 @@ export function extractToolResultText(result: unknown): string {
 	return JSON.stringify(result);
 }
 
-export function formatToolArguments(_toolName: string, args: Record<string, unknown>): string {
+export function formatToolArguments(_toolName: string, args: Record<string, unknown> | undefined): string {
+	if (!args || typeof args !== "object") return "";
 	const lines: string[] = [];
 
 	for (const [key, value] of Object.entries(args)) {

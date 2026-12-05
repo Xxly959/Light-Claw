@@ -15,6 +15,7 @@ import {
 	type Usage,
 } from "@mariozechner/pi-ai";
 
+import type { ProviderGovernor } from "./concurrency/rate-limiter.js";
 import { EMPTY_MODEL_RESPONSE_ERROR, hasActionableModelContent } from "./model-response.js";
 
 export interface ModelRouterOptions {
@@ -102,6 +103,16 @@ export class ModelRouter {
 		if (index === -1) return this.fallbacks[0];
 		return this.fallbacks[index + 1];
 	}
+
+	stateSnapshot() {
+		return {
+			primary: `${this.primary.provider}/${this.primary.id}`,
+			degraded: this.degraded,
+			failures: this.failures,
+			openUntil: this.openUntil,
+			fallbacks: this.fallbacks.map((item) => `${item.provider}/${item.id}`),
+		};
+	}
 }
 
 export interface ModelAttempt {
@@ -156,6 +167,8 @@ export function createRoutedStream(configuration: {
 	dispatch: StreamFn;
 	getApiKey(provider: string): string | undefined | Promise<string | undefined>;
 	onAttempt(attempt: ModelAttempt): void;
+	onAttemptMetrics?: (attempt: ModelAttempt & { durationMs: number }) => void;
+	governor?: ProviderGovernor;
 	timeoutMs?: number;
 }): StreamFn {
 	return (_requestModel, context, options) => {
@@ -166,8 +179,30 @@ export function createRoutedStream(configuration: {
 			let attempt = 0;
 			while (model) {
 				const selected: Model<Api> = model;
-				visited.add(`${selected.provider}/${selected.id}`);
+				const modelKey = `${selected.provider}/${selected.id}`;
+				visited.add(modelKey);
+
+				if (configuration.governor) {
+					const check = configuration.governor.canAttempt(modelKey);
+					if (!check.allowed) {
+						const skippedCandidate = configuration.router.fallbackFor(selected);
+						if (skippedCandidate && !visited.has(`${skippedCandidate.provider}/${skippedCandidate.id}`)) {
+							model = skippedCandidate;
+							continue;
+						}
+						const openMessage = failureMessage(
+							selected,
+							`Circuit breaker ${check.state} for ${modelKey}${check.retryAfterMs ? ` (retry after ${check.retryAfterMs}ms)` : ""}`,
+							false,
+						);
+						outer.push({ type: "error", reason: "error", error: openMessage });
+						outer.end(openMessage);
+						return;
+					}
+				}
+
 				attempt++;
+				const attemptStartedAt = Date.now();
 				const controller = new AbortController();
 				const signal = options?.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
 				const timer = setTimeout(
@@ -177,8 +212,19 @@ export function createRoutedStream(configuration: {
 				let final: AssistantMessage | undefined;
 				let output = false;
 				let start: AssistantMessageEvent | undefined;
+				let releaseSlot: (() => void) | undefined;
 				try {
 					signal.throwIfAborted();
+					if (configuration.governor) {
+						releaseSlot = await interruptible(
+							configuration.governor.acquireDispatchSlot(
+								selected.provider,
+								signal,
+								configuration.timeoutMs ?? 120_000,
+							),
+							signal,
+						);
+					}
 					const apiKey = await interruptible(Promise.resolve(configuration.getApiKey(selected.provider)), signal);
 					const stream = await interruptible(
 						Promise.resolve(configuration.dispatch(selected, context, { ...options, apiKey, signal })),
@@ -215,14 +261,22 @@ export function createRoutedStream(configuration: {
 					final = failureMessage(selected, error, options?.signal?.aborted ?? false);
 				} finally {
 					clearTimeout(timer);
+					releaseSlot?.();
 				}
 				if (final.stopReason !== "error" && final.stopReason !== "aborted" && !hasActionableModelContent(final)) {
 					final = { ...final, stopReason: "error", errorMessage: EMPTY_MODEL_RESPONSE_ERROR };
 				}
 				const success = final.stopReason !== "error" && final.stopReason !== "aborted";
 				const reason = final.errorMessage;
-				if (success) configuration.router.recordSuccess(selected);
-				else if (final.stopReason !== "aborted") configuration.router.recordError(reason, selected);
+				if (success) {
+					configuration.router.recordSuccess(selected);
+					configuration.governor?.recordSuccess(modelKey);
+				} else if (final.stopReason !== "aborted") {
+					configuration.router.recordError(reason, selected);
+					configuration.governor?.recordFailure(modelKey, isRetryableModelError(reason));
+				} else {
+					configuration.governor?.recordFailure(modelKey, false);
+				}
 				const candidate: Model<Api> | undefined =
 					!success &&
 					!output &&
@@ -236,7 +290,7 @@ export function createRoutedStream(configuration: {
 					success || final.usage.totalTokens > 0 || final.usage.cost.total > 0
 						? structuredClone(final.usage)
 						: null;
-				configuration.onAttempt({
+				const attemptRecord: ModelAttempt = {
 					provider: selected.provider,
 					model: selected.id,
 					attempt,
@@ -244,7 +298,9 @@ export function createRoutedStream(configuration: {
 					reason,
 					usage,
 					fallback,
-				});
+				};
+				configuration.onAttempt(attemptRecord);
+				configuration.onAttemptMetrics?.({ ...attemptRecord, durationMs: Date.now() - attemptStartedAt });
 				if (fallback) {
 					model = candidate;
 					continue;

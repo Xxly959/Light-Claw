@@ -1,5 +1,7 @@
 export { featureEnabled } from "./features.js";
 
+import { loadMcpServerConfigs } from "./mcp/config.js";
+import type { McpServerConfig } from "./mcp/types.js";
 import { parseModelPricingJson } from "./pricing.js";
 
 export type TransportKind = "feishu" | "slack";
@@ -85,6 +87,16 @@ export interface LightClawConfig {
 	channelCacheIdleTtlMs?: number;
 	feishu?: { appId: string; appSecret: string };
 	slack?: { appToken: string; botToken: string };
+	mcpServers?: Record<string, McpServerConfig>;
+	sqliteEnabled?: boolean;
+	maxConcurrentRuns?: number;
+	maxWaitingRuns?: number;
+	schedulerWaitMs?: number;
+	providerMaxConcurrency?: number;
+	providerRpm?: number;
+	opsHost?: string;
+	opsPort?: number;
+	opsAuthToken?: string;
 }
 
 function splitList(value: string | undefined): string[] {
@@ -165,6 +177,28 @@ function positiveNumber(
 		throw new Error(`${name} 必须是${inclusiveMinimum ? "不小于" : "大于"} ${minimum} 的有限数字`);
 	}
 	return parsed;
+}
+
+function optionalBoolean(value: string | undefined, fallback: boolean, name: string): boolean {
+	const raw = value?.trim().toLowerCase();
+	if (raw === undefined || raw === "") return fallback;
+	if (raw === "true") return true;
+	if (raw === "false") return false;
+	throw new Error(`${name} 必须是 true 或 false`);
+}
+
+function optionalPort(value: string | undefined, name: string): number | undefined {
+	if (value === undefined || !value.trim()) return undefined;
+	const parsed = Number(value);
+	if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 65535) {
+		throw new Error(`${name} 必须是 0 到 65535 之间的整数`);
+	}
+	return parsed;
+}
+
+function isLoopbackOpsHost(host: string): boolean {
+	const normalized = host.trim().toLowerCase();
+	return normalized === "127.0.0.1" || normalized === "::1" || normalized === "localhost";
 }
 
 function required(env: NodeJS.ProcessEnv, name: string): string {
@@ -313,6 +347,32 @@ function loadBase(env: NodeJS.ProcessEnv = process.env): LightClawConfig {
 			env.LIGHTCLAW_FEISHU_CARD_PATCH_MS !== undefined
 				? positiveInteger(env.LIGHTCLAW_FEISHU_CARD_PATCH_MS, 800, "LIGHTCLAW_FEISHU_CARD_PATCH_MS", 60_000)
 				: 800,
+		mcpServers: (() => {
+			const loaded = loadMcpServerConfigs(env);
+			return Object.keys(loaded).length > 0 ? loaded : undefined;
+		})(),
+		sqliteEnabled: optionalBoolean(env.LIGHTCLAW_SQLITE_ENABLED, true, "LIGHTCLAW_SQLITE_ENABLED"),
+		maxConcurrentRuns: positiveInteger(env.LIGHTCLAW_MAX_CONCURRENT_RUNS, 4, "LIGHTCLAW_MAX_CONCURRENT_RUNS", 64),
+		maxWaitingRuns: positiveInteger(env.LIGHTCLAW_MAX_WAITING_RUNS, 64, "LIGHTCLAW_MAX_WAITING_RUNS", 512),
+		schedulerWaitMs: positiveInteger(env.LIGHTCLAW_SCHEDULER_WAIT_MS, 60_000, "LIGHTCLAW_SCHEDULER_WAIT_MS", 600_000),
+		providerMaxConcurrency: positiveInteger(
+			env.LIGHTCLAW_PROVIDER_MAX_CONCURRENCY,
+			8,
+			"LIGHTCLAW_PROVIDER_MAX_CONCURRENCY",
+			64,
+		),
+		providerRpm: env.LIGHTCLAW_PROVIDER_RPM?.trim()
+			? positiveInteger(env.LIGHTCLAW_PROVIDER_RPM, 60, "LIGHTCLAW_PROVIDER_RPM", 10_000)
+			: undefined,
+		...(() => {
+			const opsHost = env.LIGHTCLAW_OPS_HOST?.trim() || "127.0.0.1";
+			const opsPort = optionalPort(env.LIGHTCLAW_OPS_PORT, "LIGHTCLAW_OPS_PORT");
+			const opsAuthToken = env.LIGHTCLAW_OPS_AUTH_TOKEN?.trim() || undefined;
+			if (opsPort !== undefined && !isLoopbackOpsHost(opsHost) && !opsAuthToken) {
+				throw new Error(`LIGHTCLAW_OPS_HOST=${opsHost} 为非回环地址，必须设置 LIGHTCLAW_OPS_AUTH_TOKEN`);
+			}
+			return { opsHost, opsPort, opsAuthToken };
+		})(),
 	};
 }
 

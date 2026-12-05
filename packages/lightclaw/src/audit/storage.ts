@@ -18,9 +18,11 @@ import {
 import { join } from "node:path";
 import { physicalPath, resolveControlDirectory } from "../goals/control.js";
 import { assertResourceCapacity, resourceNumber } from "../resource-policy.js";
+import type { SqliteControlStore } from "../storage/sqlite-store.js";
 
 export class CriticalAuditError extends Error {}
 const roots = new Map<string, string>();
+const sqliteSinks = new Map<string, SqliteControlStore>();
 export function configureAuditDirectory(workspace: string, control: string): void {
 	roots.set(physicalPath(workspace), join(resolveControlDirectory(workspace, control), ".audit"));
 }
@@ -29,6 +31,18 @@ export function resolveAuditDirectory(workspace: string): string {
 		roots.get(physicalPath(workspace)) ??
 		join(resolveControlDirectory(workspace, process.env.LIGHTCLAW_CONTROL_DIR), ".audit")
 	);
+}
+export function resolveControlSqlitePath(workspace: string): string {
+	return join(resolveAuditDirectory(workspace), "..", "lightclaw-state.sqlite");
+}
+export function registerAuditSqliteSink(workspace: string, store: SqliteControlStore): void {
+	sqliteSinks.set(physicalPath(workspace), store);
+}
+export function unregisterAuditSqliteSink(workspace: string): void {
+	sqliteSinks.delete(physicalPath(workspace));
+}
+export function getAuditSqliteSink(workspace: string): SqliteControlStore | undefined {
+	return sqliteSinks.get(physicalPath(workspace));
 }
 function assertDirectory(directory: string): void {
 	mkdirSync(directory, { recursive: true, mode: 0o700 });

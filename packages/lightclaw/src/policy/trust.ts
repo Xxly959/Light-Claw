@@ -22,10 +22,15 @@ export function resolveTrust(input: TrustInput): TrustLevel {
 	return input.trustedUserIds.includes(input.user.trim()) ? "trusted" : "untrusted";
 }
 
-/** 降级判定：不可信来源下的执行、外发与写入能力需要人工确认。 */
+/** 降级判定：不可信来源下的执行、外发、写入与外部 MCP 能力需要人工确认。 */
 export function requiresApprovalUnderTrust(toolCapabilities: readonly string[], trust: TrustLevel): boolean {
 	if (trust === "trusted") return false;
 	return toolCapabilities.some(
-		(capability) => capability === "exec" || capability === "upload" || capability === "fs:write",
+		(capability) =>
+			capability === "exec" ||
+			capability === "upload" ||
+			capability === "fs:write" ||
+			capability === "mcp:read" ||
+			capability === "mcp:write",
 	);
 }

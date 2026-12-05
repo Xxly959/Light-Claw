@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -7,9 +8,16 @@ import {
 	getOrCreateRunner,
 	releaseRunner,
 } from "./agent.js";
-import { CriticalAuditError, configureAuditDirectory } from "./audit/storage.js";
+import {
+	CriticalAuditError,
+	configureAuditDirectory,
+	registerAuditSqliteSink,
+	unregisterAuditSqliteSink,
+} from "./audit/storage.js";
 import { assertControlAuthorized, ControlAuthorizationError } from "./authorization.js";
 import { createRuntimeChatContext } from "./chat-context.js";
+import { ProviderGovernor } from "./concurrency/rate-limiter.js";
+import { GlobalRunScheduler } from "./concurrency/scheduler.js";
 import type { LightClawConfig } from "./config.js";
 import { DurableInbox } from "./durable-inbox.js";
 import { writeDurableJson } from "./durable-state.js";
@@ -26,8 +34,12 @@ import {
 import { GoalStore } from "./goals/store.js";
 import { CacheCapacityError, IdleResourceCache } from "./idle-cache.js";
 import * as log from "./log.js";
+import { createMcpManager, type McpManager } from "./mcp/manager.js";
+import type { ModelRouter } from "./model-router.js";
 import { type RunAuditEvent, appendAuditEvent as writeAuditEvent } from "./observability.js";
 import { OperationJournal } from "./operations.js";
+import { MetricsRegistry } from "./ops/metrics.js";
+import { OpsHttpServer } from "./ops/server.js";
 import { ApprovalStore } from "./policy/approvals.js";
 import { handleApprovalCommand } from "./policy/commands.js";
 import { PromptDraftStore, PromptEntryStore, type PromptRewriter } from "./prompt-input.js";
@@ -35,6 +47,7 @@ import { handlePromptWorkflow } from "./prompt-workflow.js";
 import { handleRecoveryCommand } from "./recovery-control.js";
 import { diagnosticText } from "./redaction.js";
 import { assertNoUnconfirmedDockerTasks, type SandboxConfig } from "./sandbox.js";
+import { SqliteControlStore } from "./storage/sqlite-store.js";
 import { ChannelStore } from "./store.js";
 import { withTimeout } from "./timeouts.js";
 import { type ChatEvent, type ChatHandler, type ChatTransport, isImmediateGoalControl } from "./transport.js";
@@ -62,6 +75,8 @@ export interface RuntimeOptions {
 	) => AgentRunner;
 	releaseRunner?: (directory: string) => void;
 	onRun?: (event: ChatEvent, result: AgentRunResult) => void;
+	mcpManager?: McpManager;
+	sqliteStore?: SqliteControlStore;
 }
 
 /**
@@ -97,6 +112,36 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 	await assertControlIsolation(workingDir, controlDir, sandbox);
 	configureAuditDirectory(workingDir, controlDir);
 	const controlLock = acquireControlLock(controlDir);
+	const ownsSqliteStore = options.sqliteStore === undefined && config.sqliteEnabled !== false;
+	let sqliteStore: SqliteControlStore | undefined = options.sqliteStore;
+	try {
+		if (!sqliteStore && config.sqliteEnabled !== false) {
+			sqliteStore = new SqliteControlStore(join(controlDir, "lightclaw-state.sqlite"));
+		}
+		if (sqliteStore) {
+			registerAuditSqliteSink(workingDir, sqliteStore);
+		}
+	} catch (error) {
+		controlLock.release();
+		throw error;
+	}
+	const instanceOwnerId = `${process.pid}-${randomUUID().slice(0, 8)}`;
+	const metrics = new MetricsRegistry();
+	const scheduler = new GlobalRunScheduler({
+		maxConcurrentRuns: config.maxConcurrentRuns,
+		maxWaitingRuns: config.maxWaitingRuns,
+		acquireTimeoutMs: config.schedulerWaitMs,
+	});
+	const providerGovernor = new ProviderGovernor({
+		maxConcurrentPerProvider: config.providerMaxConcurrency,
+		rpmPerProvider: config.providerRpm,
+	});
+	const sharedModelRouters = new Map<string, ModelRouter>();
+	const syncSchedulerMetrics = () => {
+		const snap = scheduler.snapshot();
+		metrics.setGauge("lightclaw_active_runs", snap.active);
+		metrics.setGauge("lightclaw_scheduler_waiting_runs", snap.waiting);
+	};
 	const inbox = new DurableInbox(join(controlDir, ".inbox"));
 	inbox.recover();
 	inbox.dispatchPaused = true;
@@ -117,6 +162,13 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 				.catch((error) => log.logWarning("Fault hook failed", diagnosticText(String(error))));
 	}
 	const inFlight = new Set<Promise<void>>();
+	const mcpManager =
+		options.mcpManager ??
+		(config.mcpServers && Object.keys(config.mcpServers).length > 0
+			? createMcpManager(config.mcpServers, {
+					onServerFault: (serverId, error) => reportFault("mcp_server_failed", "system", `${serverId}: ${error}`),
+				})
+			: undefined);
 	const platformRequests = new Set<Promise<unknown>>();
 	function trackPlatformRequest<T>(operation: () => Promise<T>): Promise<T> {
 		const request = Promise.resolve().then(operation);
@@ -156,6 +208,7 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 		approvals: ApprovalStore;
 		stopRequested: boolean;
 		stopMessageId?: string;
+		stopAbort?: AbortController;
 	}
 
 	const channelStates = new IdleResourceCache<ChannelState>(
@@ -192,20 +245,26 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 				onDecision: (ticket) =>
 					appendAuditEvent(workingDir, { type: "approval_decided", channelId, detail: JSON.stringify(ticket) }),
 			});
+			const channelSandbox = resolveChannelSandbox(channelId, sandbox, config);
+			const archiveConfig = {
+				channelDir,
+				visibleChannelDir: `${channelSandbox.type === "docker" ? "/workspace" : workingDir}/${channelId}`,
+			};
+			const mcpTools = mcpManager?.getToolsForChannel(channelId, archiveConfig);
 			return {
 				running: false,
 				inUse: 0,
 				store: createStore(),
 				goals,
 				approvals,
-				runner: (options.createRunner ?? getOrCreateRunner)(
-					resolveChannelSandbox(channelId, sandbox, config),
-					channelId,
-					channelDir,
-					config,
-					goals,
-					{ approvals },
-				),
+				runner: (options.createRunner ?? getOrCreateRunner)(channelSandbox, channelId, channelDir, config, goals, {
+					approvals,
+					sqliteStore,
+					sharedModelRouters,
+					providerGovernor,
+					metrics,
+					...(mcpTools && mcpTools.length > 0 ? { mcpTools } : {}),
+				}),
 				stopRequested: false,
 			};
 		});
@@ -307,6 +366,7 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 				return;
 			}
 			state.stopRequested = true;
+			state.stopAbort?.abort();
 			state.runner.abort();
 			if (state.goals.get()?.status === "active") state.goals.pause("用户停止");
 			await deliver(channelId, "stop", async () => {
@@ -466,6 +526,7 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 						) {
 							assertControlAuthorized(event, state.runOwnerUserId, config.controlAdminUserIds);
 							state.stopRequested = true;
+							state.stopAbort?.abort();
 							state.runner.abort();
 						}
 					}
@@ -534,6 +595,8 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 							? event.user
 							: undefined);
 				state.stopRequested = false;
+				const stopAbort = new AbortController();
+				state.stopAbort = stopAbort;
 				let currentEvent = {
 					...event,
 					user:
@@ -545,7 +608,23 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 						event.user,
 					text: resolveRunText(event, command),
 				};
+				let schedulerLease: { waitMs: number; release: () => void } | undefined;
+				let channelLeaseToken: number | undefined;
 				try {
+					schedulerLease = await scheduler.acquire({
+						channelId: event.channel,
+						priority: command.retryText ? "high" : "normal",
+						signal: stopAbort.signal,
+					});
+					syncSchedulerMetrics();
+					metrics.observeHistogram("lightclaw_scheduler_wait_seconds", schedulerLease.waitMs / 1000);
+					if (sqliteStore) {
+						const lease = sqliteStore.acquireChannelLease(event.channel, instanceOwnerId, 300_000);
+						if (!lease.acquired) {
+							throw new Error(`频道 ${event.channel} 租约被占用（${lease.holder ?? "unknown"}）`);
+						}
+						channelLeaseToken = lease.fencingToken;
+					}
 					while (!state.stopRequested) {
 						const before = state.goals.get();
 						const ctx = createChatContext(currentEvent, transport, isEvent);
@@ -726,6 +805,14 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 						),
 					);
 				} finally {
+					if (channelLeaseToken !== undefined && sqliteStore) {
+						try {
+							sqliteStore.releaseChannelLease(event.channel, instanceOwnerId, channelLeaseToken);
+						} catch {}
+					}
+					schedulerLease?.release();
+					syncSchedulerMetrics();
+					state.stopAbort = undefined;
 					state.running = false;
 					state.runOwnerUserId = undefined;
 					state.runGoalId = undefined;
@@ -753,6 +840,58 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 	};
 
 	const transport = options.createTransport(handler, inbox);
+	const opsServer =
+		config.opsPort !== undefined
+			? new OpsHttpServer({
+					host: config.opsHost,
+					port: config.opsPort,
+					authToken: config.opsAuthToken,
+					getHealth: () => ({
+						ok: !stopping,
+						detail: {
+							status: stopping ? "stopping" : "ok",
+							pid: process.pid,
+							ready: runtimeReady,
+						},
+					}),
+					getReady: () => ({
+						ready: runtimeReady && !stopping,
+						detail: {
+							ready: runtimeReady,
+							stopping,
+							platform: transport.connectionStatus?.() ?? "unverified",
+							mcp: mcpManager?.status() ?? [],
+						},
+					}),
+					getStatus: () => ({
+						pid: process.pid,
+						ready: runtimeReady,
+						stopping,
+						platform: transport.connectionStatus?.() ?? "unverified",
+						scheduler: scheduler.snapshot(),
+						governor: providerGovernor.snapshot(),
+						sqlite: sqliteStore?.stats() ?? null,
+						routers: [...sharedModelRouters.values()].map((router) => router.stateSnapshot()),
+					}),
+					getMetrics: () => {
+						syncSchedulerMetrics();
+						for (const item of mcpManager?.status() ?? []) {
+							metrics.setGauge("lightclaw_mcp_servers_status", item.status === "connected" ? 1 : 0, {
+								server: item.serverId,
+								status: item.status,
+							});
+						}
+						return metrics.renderPrometheus();
+					},
+					queryAudit: sqliteStore
+						? (filter) => ({
+								...sqliteStore.queryToolAudit(filter),
+								summary: sqliteStore.summarizeToolAudit(filter),
+							})
+						: undefined,
+					getMcpStatus: () => mcpManager?.status() ?? [],
+				})
+			: undefined;
 	const eventsWatcher = createEventsWatcher(workingDir, transport, {
 		misfireMaxLatenessMs: config.scheduleMisfireMaxLatenessMs,
 		onFault: (fault) => reportFault(fault.kind, "system", JSON.stringify(fault)),
@@ -782,23 +921,44 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 		eventsWatcher.stop();
 		for (const state of channelStates.values()) {
 			state.stopRequested = true;
+			state.stopAbort?.abort();
 			state.runner.abort();
 			// Keep active goals recoverable on process restart; user pause/cancel remains distinct.
 		}
+		scheduler.close();
 		shutdownPromise = (async () => {
 			await transport.stop?.();
 			await Promise.allSettled([...inFlight]);
 			// A wrapper timeout does not prove the native platform request has settled.
 			while (platformRequests.size) await Promise.allSettled([...platformRequests]);
 			channelStates.close();
-			assertNoUnconfirmedDockerTasks();
-			controlLock.release();
+			try {
+				await mcpManager?.close();
+				await opsServer?.stop();
+			} finally {
+				metrics.stopEventLoopMonitor();
+				unregisterAuditSqliteSink(workingDir);
+				if (ownsSqliteStore) {
+					sqliteStore?.close();
+				}
+				assertNoUnconfirmedDockerTasks();
+				controlLock.release();
+			}
 		})();
 		return shutdownPromise;
 	}
 
 	async function start(): Promise<void> {
 		try {
+			metrics.startEventLoopMonitor();
+			await opsServer?.start();
+			if (sqliteStore) {
+				for (const record of inbox.list()) {
+					sqliteStore.upsertInboxRecord(record);
+				}
+			}
+			await mcpManager?.start();
+			if (stopping) throw new Error("Startup interrupted by shutdown");
 			await transport.start();
 			if (stopping) throw new Error("Startup interrupted by shutdown");
 			runtimeReady = true;
@@ -876,6 +1036,12 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 		transport,
 		inbox,
 		goalStore,
+		mcpManager,
+		sqliteStore,
+		scheduler,
+		providerGovernor,
+		metrics,
+		opsServer,
 		start,
 		shutdown,
 		async compact(channelId: string): Promise<void> {

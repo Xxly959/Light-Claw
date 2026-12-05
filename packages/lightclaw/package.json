@@ -18,6 +18,8 @@
 		"scripts/local-release.mjs",
 		"scripts/verify-install.mjs",
 		"scripts/acceptance-plan.mjs",
+		"scripts/bench-backend.mjs",
+		"scripts/simulate-e2e.mjs",
 		"scripts/state-backup.py",
 		"docs/deployment.zh-CN.md",
 		"CHANGELOG.md",
@@ -29,7 +31,9 @@
 		"docs/project-scope.zh-CN.md",
 		"docs/learning-path.zh-CN.md",
 		"docs/architecture.zh-CN.md",
-		"docs/goals.zh-CN.md"
+		"docs/goals.zh-CN.md",
+		"docs/mcp.zh-CN.md",
+		"docs/backend-architecture.zh-CN.md"
 	],
 	"scripts": {
 		"release:source": "node scripts/local-release.mjs",

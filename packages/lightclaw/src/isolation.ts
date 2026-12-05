@@ -37,6 +37,7 @@ export interface IsolationReport {
 	trustedUserIdsConfigured: boolean;
 	policyMode: "enforce" | "off";
 	auditPayloadMode: "off" | "digest" | "full";
+	mcpServerCount: number;
 	findings: string[];
 }
 
@@ -180,6 +181,23 @@ export async function buildIsolationReport(options: {
 			`审计原文模式为 ${payloadMode}：只有参数摘要可查；需要复盘原文时显式设置 LIGHTCLAW_AUDIT_PAYLOAD_MODE=full`,
 		);
 
+	const enabledMcpServers = Object.values(options.config.mcpServers ?? {}).filter((server) => server.enabled);
+	const mcpServerCount = enabledMcpServers.length;
+	if (mcpServerCount > 0) {
+		const stdioCount = enabledMcpServers.filter((server) => server.transport === "stdio").length;
+		const httpCount = enabledMcpServers.filter((server) => server.transport === "http").length;
+		findings.push(
+			`已启用 ${mcpServerCount} 个外部 MCP server（stdio=${stdioCount}, http=${httpCount}）：MCP 工具在宿主或远端端点执行，不受 Docker --network none 容器隔离，未列入只读白名单的工具默认需要人工审批`,
+		);
+		const readOnlyCount = enabledMcpServers.reduce((sum, server) => sum + server.readOnlyTools.length, 0);
+		if (readOnlyCount > 0) {
+			findings.push(`已显式豁免审批的只读 MCP 工具共 ${readOnlyCount} 个（readOnlyTools 白名单）`);
+		}
+		if (options.config.policyMode === "off") {
+			findings.push("警告：LIGHTCLAW_POLICY_MODE=off 已关闭策略裁决，所有已启用的外部 MCP 工具将绕过审批直接执行");
+		}
+	}
+
 	return {
 		scope: "single-tenant",
 		configuredChannelIsolation: !docker
@@ -199,6 +217,7 @@ export async function buildIsolationReport(options: {
 		trustedUserIdsConfigured: trustedConfigured,
 		policyMode: options.config.policyMode ?? "enforce",
 		auditPayloadMode: payloadMode,
+		mcpServerCount,
 		findings,
 	};
 }

@@ -21,6 +21,8 @@ export interface DecideInput {
 	channelId: string;
 	/** 工具自声明能力；缺省时回落到注册表。 */
 	capabilities?: readonly ToolCapability[];
+	/** 工具自带的额外审批原因（如未列入只读白名单的外部 MCP 工具）。 */
+	approvalReasons?: readonly string[];
 	approvals?: { consume(signature: string): ApprovalTicket | undefined };
 }
 
@@ -56,11 +58,16 @@ export function digestArguments(args: Record<string, unknown> | undefined): stri
 		.digest("hex");
 }
 
-/** 策略强制审批只覆盖可能改变外部状态的写操作，避免 goal 控制被反复打断。 */
+/** 策略强制审批只覆盖可能改变外部状态的写操作与外部 MCP 能力，避免 goal 控制被反复打断。 */
 function forceApproval(grant: ChannelGrant, capabilities: readonly ToolCapability[]): boolean {
 	if (grant.approval !== "always") return false;
 	return capabilities.some(
-		(capability) => capability === "fs:write" || capability === "exec" || capability === "upload",
+		(capability) =>
+			capability === "fs:write" ||
+			capability === "exec" ||
+			capability === "upload" ||
+			capability === "mcp:read" ||
+			capability === "mcp:write",
 	);
 }
 
@@ -91,6 +98,12 @@ export function decideToolCall(input: DecideInput): DecisionResult {
 	}
 
 	const reasons: string[] = [...assessment.reasons];
+	for (const extraReason of input.approvalReasons ?? []) {
+		if (extraReason && !reasons.includes(extraReason)) reasons.push(extraReason);
+	}
+	if (capabilities.includes("mcp:write") && !reasons.some((reason) => reason.includes("MCP"))) {
+		reasons.push("外部 MCP 写/外联能力需要确认");
+	}
 	if (requiresApprovalUnderTrust(capabilities, input.trust)) reasons.push("来源不可信，执行或外发需要确认");
 	if (forceApproval(input.grant, capabilities)) reasons.push("频道策略要求每次确认");
 

@@ -8,7 +8,7 @@
 import { createHash } from "node:crypto";
 import type { PolicyDecision } from "../policy/decide.js";
 import { redactDiagnosticValue } from "../redaction.js";
-import { appendManagedAudit, writeManagedPayload } from "./storage.js";
+import { appendManagedAudit, getAuditSqliteSink, writeManagedPayload } from "./storage.js";
 
 export type PayloadMode = "off" | "digest" | "full";
 export type ToolAuditOutcome = "ok" | "error" | "blocked" | "started";
@@ -47,14 +47,37 @@ function safeSegment(value: string): string {
 }
 
 export function appendToolAuditEvent(workspaceDir: string, event: ToolAuditEvent): void {
-	const line = `${JSON.stringify(
-		redactDiagnosticValue({
-			ts: new Date().toISOString(),
-			...event,
-			capabilities: [...event.capabilities],
-		}),
-	)}\n`;
+	const ts = new Date().toISOString();
+	const redacted = redactDiagnosticValue({
+		ts,
+		...event,
+		capabilities: [...event.capabilities],
+	}) as Record<string, unknown>;
+	const line = `${JSON.stringify(redacted)}\n`;
 	appendManagedAudit(workspaceDir, "tool-calls.jsonl", line);
+	const sink = getAuditSqliteSink(workspaceDir);
+	if (sink) {
+		sink.insertToolAudit({
+			ts: typeof redacted.ts === "string" ? redacted.ts : ts,
+			runId: typeof redacted.runId === "string" ? redacted.runId : event.runId,
+			channelId: typeof redacted.channelId === "string" ? redacted.channelId : event.channelId,
+			toolCallId: typeof redacted.toolCallId === "string" ? redacted.toolCallId : event.toolCallId,
+			toolName: typeof redacted.toolName === "string" ? redacted.toolName : event.toolName,
+			capabilities: Array.isArray(redacted.capabilities)
+				? redacted.capabilities.map((item) => String(item))
+				: event.capabilities,
+			trust: typeof redacted.trust === "string" ? redacted.trust : event.trust,
+			decision: event.decision,
+			reason: typeof redacted.reason === "string" ? redacted.reason : undefined,
+			approvalId: typeof redacted.approvalId === "string" ? redacted.approvalId : undefined,
+			argsDigest: typeof redacted.argsDigest === "string" ? redacted.argsDigest : event.argsDigest,
+			argsSummary: typeof redacted.argsSummary === "string" ? redacted.argsSummary : event.argsSummary,
+			outcome: event.outcome,
+			exitCode: typeof redacted.exitCode === "number" ? redacted.exitCode : undefined,
+			durationMs: typeof redacted.durationMs === "number" ? redacted.durationMs : event.durationMs,
+			errorClass: typeof redacted.errorClass === "string" ? redacted.errorClass : undefined,
+		});
+	}
 }
 
 /**

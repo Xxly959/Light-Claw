@@ -5,6 +5,8 @@
  * 规则表可以扩展，但任何新增规则都不应把已确认的动作改回自动放行。
  */
 
+import { redactDiagnosticValue } from "../redaction.js";
+
 export interface DangerAssessment {
 	dangerous: boolean;
 	reasons: string[];
@@ -70,10 +72,32 @@ export function isSensitivePath(path: string | undefined): boolean {
 	return SENSITIVE_PATH.test(path) || SENSITIVE_EXTENSION.test(path) || SENSITIVE_SYSTEM.test(path);
 }
 
+function summarizeMcpCall(toolName: string, args: Record<string, unknown> | undefined): string {
+	if (!args || Object.keys(args).length === 0) return toolName;
+	const redacted = redactDiagnosticValue(args);
+	if (!redacted || typeof redacted !== "object" || Array.isArray(redacted)) return toolName;
+	const parts: string[] = [];
+	for (const [key, value] of Object.entries(redacted as Record<string, unknown>)) {
+		if (parts.length >= 6) {
+			parts.push("...");
+			break;
+		}
+		if (typeof value === "string") parts.push(`${key}=${singleLine(value, 48)}`);
+		else if (typeof value === "number" || typeof value === "boolean" || value === null)
+			parts.push(`${key}=${String(value)}`);
+		else if (Array.isArray(value)) parts.push(`${key}=[${value.length}]`);
+		else parts.push(`${key}={...}`);
+	}
+	return parts.length > 0 ? singleLine(`${toolName} (${parts.join(", ")})`, 200) : toolName;
+}
+
 /**
  * 生成人类可读、可审计的调用摘要。摘要只描述动作与目标，不复制参数全文。
  */
 export function summarizeToolCall(toolName: string, args: Record<string, unknown> | undefined): string {
+	if (toolName.startsWith("mcp__")) {
+		return summarizeMcpCall(toolName, args);
+	}
 	if (toolName === "bash") {
 		const command = stringField(args, "command");
 		return command ? `bash: ${singleLine(command, 200)}` : "bash: (无命令)";
@@ -82,10 +106,29 @@ export function summarizeToolCall(toolName: string, args: Record<string, unknown
 		const query = stringField(args, "query");
 		return query ? `memory_search: ${singleLine(query, 120)}` : "memory_search";
 	}
+	if (toolName === "memory_upsert") {
+		const rules = Array.isArray(args?.rules) ? args.rules.length : 0;
+		const entries = Array.isArray(args?.entries) ? args.entries : [];
+		const topics = [
+			...new Set(
+				entries
+					.map((item) =>
+						item && typeof item === "object" && "topic" in item && typeof item.topic === "string"
+							? item.topic.trim()
+							: "",
+					)
+					.filter(Boolean),
+			),
+		];
+		const suffix = topics.length > 0 ? ` [${topics.slice(0, 4).join(", ")}${topics.length > 4 ? ", ..." : ""}]` : "";
+		return singleLine(`memory_upsert: ${rules} rules, ${entries.length} entries${suffix}`, 120);
+	}
 	const pathTarget = stringField(args, "path") ?? stringField(args, "file_path");
 	if (pathTarget) return `${toolName}: ${singleLine(pathTarget, 200)}`;
 	return toolName;
 }
+
+const MCP_PATH_FIELDS = ["path", "file_path", "filePath", "file", "uri"] as const;
 
 export function assessDanger(toolName: string, args: Record<string, unknown> | undefined): DangerAssessment {
 	const summary = summarizeToolCall(toolName, args);
@@ -99,6 +142,14 @@ export function assessDanger(toolName: string, args: Record<string, unknown> | u
 	} else if (toolName === "read" || toolName === "attach" || toolName === "write" || toolName === "edit") {
 		const path = stringField(args, "path") ?? stringField(args, "file_path");
 		if (isSensitivePath(path)) reasons.push("访问凭据或密钥类文件");
+	} else if (toolName.startsWith("mcp__")) {
+		for (const field of MCP_PATH_FIELDS) {
+			const candidate = stringField(args, field);
+			if (isSensitivePath(candidate)) {
+				reasons.push("访问凭据或密钥类文件");
+				break;
+			}
+		}
 	}
 
 	return { dangerous: reasons.length > 0, reasons, summary };

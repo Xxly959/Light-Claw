@@ -1,0 +1,822 @@
+import { chmodSync, existsSync, lstatSync, mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import type { AuditRecord } from "../audit/query.js";
+import type { InboxRecord, InboxStatus } from "../durable-inbox.js";
+import { physicalPath } from "../goals/control.js";
+import type { PolicyDecision } from "../policy/decide.js";
+
+export interface StoredToolAuditInput {
+	ts?: string;
+	runId: string;
+	channelId: string;
+	toolCallId: string;
+	toolName: string;
+	capabilities: readonly string[];
+	trust: string;
+	decision: PolicyDecision;
+	reason?: string;
+	approvalId?: string;
+	argsDigest: string;
+	argsSummary: string;
+	outcome: "ok" | "error" | "blocked" | "started";
+	exitCode?: number;
+	durationMs: number;
+	errorClass?: string;
+}
+
+export interface SqliteAuditQuery {
+	tool?: string;
+	channel?: string;
+	outcome?: string;
+	decision?: string;
+	since?: string;
+	until?: string;
+	limit?: number;
+	offset?: number;
+}
+
+export interface SqliteAuditSummary {
+	total: number;
+	byOutcome: Record<string, number>;
+	byDecision: Record<string, number>;
+	topTools: Array<{ toolName: string; count: number }>;
+	avgDurationMs: number;
+}
+
+export interface StoredRunEventInput {
+	ts?: string;
+	type: string;
+	channelId: string;
+	goalId?: string;
+	attemptId?: string;
+	cycle?: number;
+	durationMs?: number;
+	stopReason?: string;
+	toolCalls?: number;
+	toolErrors?: number;
+	inputTokens?: number;
+	outputTokens?: number;
+	cost?: number;
+	detail?: string;
+}
+
+export interface ChannelLeaseResult {
+	acquired: boolean;
+	fencingToken?: number;
+	holder?: string;
+	expiresAt?: number;
+}
+
+export interface ArchiveFileState {
+	dev: number;
+	ino: number;
+	byteOffset: number;
+	chunkCount: number;
+}
+
+export interface ArchiveChunkRow {
+	chunkIndex: number;
+	startHeader: string;
+	endHeader: string;
+	tokens: string;
+	body: string;
+}
+
+export interface ArchiveFtsHit {
+	sourceFile: string;
+	chunkIndex: number;
+	startHeader: string;
+	endHeader: string;
+	body: string;
+	rank: number;
+}
+
+export interface SqliteStoreStats {
+	dbPath: string;
+	schemaVersion: number;
+	journalMode: string;
+	counts: {
+		toolAuditEvents: number;
+		runEvents: number;
+		inboxLedger: number;
+		channelLeases: number;
+		archiveChunks: number;
+	};
+}
+
+export interface SqliteControlStoreOptions {
+	readOnly?: boolean;
+	busyTimeoutMs?: number;
+}
+
+function asString(value: unknown): string {
+	return typeof value === "string" ? value : "";
+}
+
+function asOptionalString(value: unknown): string | undefined {
+	return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function asNumber(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function asOptionalNumber(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
+	{
+		version: 1,
+		sql: `
+CREATE TABLE IF NOT EXISTS tool_audit_events (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts TEXT NOT NULL,
+	run_id TEXT NOT NULL,
+	channel_id TEXT NOT NULL,
+	tool_call_id TEXT NOT NULL,
+	tool_name TEXT NOT NULL,
+	capabilities_json TEXT NOT NULL,
+	trust TEXT NOT NULL,
+	decision TEXT NOT NULL,
+	reason TEXT,
+	approval_id TEXT,
+	args_digest TEXT NOT NULL,
+	args_summary TEXT NOT NULL,
+	outcome TEXT NOT NULL,
+	exit_code INTEGER,
+	duration_ms INTEGER NOT NULL,
+	error_class TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_audit_channel_ts ON tool_audit_events (channel_id, ts);
+CREATE INDEX IF NOT EXISTS idx_audit_tool_outcome ON tool_audit_events (tool_name, outcome);
+CREATE INDEX IF NOT EXISTS idx_audit_decision_ts ON tool_audit_events (decision, ts);
+CREATE INDEX IF NOT EXISTS idx_audit_run ON tool_audit_events (run_id);
+
+CREATE TABLE IF NOT EXISTS run_events (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts TEXT NOT NULL,
+	type TEXT NOT NULL,
+	channel_id TEXT NOT NULL,
+	goal_id TEXT,
+	attempt_id TEXT,
+	cycle INTEGER,
+	duration_ms INTEGER,
+	stop_reason TEXT,
+	tool_calls INTEGER,
+	tool_errors INTEGER,
+	input_tokens INTEGER,
+	output_tokens INTEGER,
+	cost REAL,
+	detail TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_runs_channel_ts ON run_events (channel_id, ts);
+CREATE INDEX IF NOT EXISTS idx_runs_type_ts ON run_events (type, ts);
+
+CREATE TABLE IF NOT EXISTS inbox_ledger (
+	id TEXT PRIMARY KEY,
+	channel_id TEXT NOT NULL,
+	status TEXT NOT NULL,
+	revision INTEGER NOT NULL,
+	admission_order INTEGER,
+	fingerprint TEXT NOT NULL,
+	accepted_at INTEGER NOT NULL,
+	expires_at INTEGER NOT NULL,
+	attempts INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	detail TEXT,
+	payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_inbox_status_order ON inbox_ledger (status, admission_order, accepted_at);
+CREATE INDEX IF NOT EXISTS idx_inbox_channel_status ON inbox_ledger (channel_id, status);
+
+CREATE TABLE IF NOT EXISTS channel_leases (
+	channel_id TEXT PRIMARY KEY,
+	owner_id TEXT NOT NULL,
+	fencing_token INTEGER NOT NULL,
+	expires_at INTEGER NOT NULL,
+	heartbeat_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS archive_files (
+	channel_id TEXT NOT NULL,
+	source_file TEXT NOT NULL,
+	dev INTEGER NOT NULL,
+	ino INTEGER NOT NULL,
+	byte_offset INTEGER NOT NULL,
+	chunk_count INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (channel_id, source_file)
+);
+
+CREATE TABLE IF NOT EXISTS archive_chunks (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	channel_id TEXT NOT NULL,
+	source_file TEXT NOT NULL,
+	chunk_index INTEGER NOT NULL,
+	start_header TEXT NOT NULL,
+	end_header TEXT NOT NULL,
+	tokens TEXT NOT NULL,
+	body TEXT NOT NULL,
+	UNIQUE (channel_id, source_file, chunk_index)
+);
+CREATE INDEX IF NOT EXISTS idx_archive_chunks_channel ON archive_chunks (channel_id, source_file, chunk_index);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS archive_chunks_fts USING fts5(
+	tokens,
+	body UNINDEXED,
+	content='archive_chunks',
+	content_rowid='id',
+	tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_archive_chunks_ai AFTER INSERT ON archive_chunks BEGIN
+	INSERT INTO archive_chunks_fts (rowid, tokens, body) VALUES (new.id, new.tokens, new.body);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_archive_chunks_ad AFTER DELETE ON archive_chunks BEGIN
+	INSERT INTO archive_chunks_fts (archive_chunks_fts, rowid, tokens, body) VALUES ('delete', old.id, old.tokens, old.body);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_archive_chunks_au AFTER UPDATE ON archive_chunks BEGIN
+	INSERT INTO archive_chunks_fts (archive_chunks_fts, rowid, tokens, body) VALUES ('delete', old.id, old.tokens, old.body);
+	INSERT INTO archive_chunks_fts (rowid, tokens, body) VALUES (new.id, new.tokens, new.body);
+END;
+`,
+	},
+];
+
+export class SqliteControlStore {
+	private readonly db: DatabaseSync;
+	private readonly readOnly: boolean;
+	private closed = false;
+	readonly dbPath: string;
+
+	constructor(dbPath: string, options: SqliteControlStoreOptions = {}) {
+		this.readOnly = options.readOnly === true;
+		const busyTimeoutMs = options.busyTimeoutMs ?? 5_000;
+
+		if (dbPath === ":memory:") {
+			if (this.readOnly) throw new Error("内存 SQLite 数据库不支持只读模式");
+			this.dbPath = dbPath;
+		} else {
+			const parentDir = dirname(dbPath);
+			if (!this.readOnly) {
+				mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+			}
+			const resolvedParent = physicalPath(parentDir);
+			if (resolvedParent !== parentDir) {
+				throw new Error(`SQLite 数据库父目录不能包含符号链接：${parentDir}`);
+			}
+			if (existsSync(dbPath)) {
+				const stat = lstatSync(dbPath);
+				if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) {
+					throw new Error(`SQLite 数据库文件必须是单链接普通文件：${dbPath}`);
+				}
+			}
+			this.dbPath = dbPath;
+		}
+
+		this.db = new DatabaseSync(this.dbPath, {
+			readOnly: this.readOnly,
+			timeout: busyTimeoutMs,
+		});
+
+		if (!this.readOnly) {
+			if (this.dbPath !== ":memory:") {
+				chmodSync(this.dbPath, 0o600);
+			}
+			this.db.exec(`
+				PRAGMA journal_mode = WAL;
+				PRAGMA synchronous = NORMAL;
+				PRAGMA busy_timeout = ${busyTimeoutMs};
+				PRAGMA foreign_keys = ON;
+				PRAGMA temp_store = MEMORY;
+			`);
+			this.runMigrations();
+		} else {
+			this.db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
+		}
+	}
+
+	private assertOpen(): void {
+		if (this.closed) throw new Error("SqliteControlStore 已关闭");
+	}
+
+	private runMigrations(): void {
+		this.db.exec(`
+			CREATE TABLE IF NOT EXISTS schema_migrations (
+				version INTEGER PRIMARY KEY,
+				applied_at TEXT NOT NULL
+			);
+		`);
+		const row = this.db.prepare("SELECT COALESCE(MAX(version), 0) AS current_version FROM schema_migrations").get() as
+			| { current_version?: number }
+			| undefined;
+		const currentVersion = asNumber(row?.current_version);
+		const insertMigration = this.db.prepare("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)");
+
+		for (const migration of MIGRATIONS) {
+			if (migration.version <= currentVersion) continue;
+			this.db.exec("BEGIN IMMEDIATE;");
+			try {
+				this.db.exec(migration.sql);
+				insertMigration.run(migration.version, new Date().toISOString());
+				this.db.exec("COMMIT;");
+			} catch (error) {
+				try {
+					this.db.exec("ROLLBACK;");
+				} catch {}
+				throw error;
+			}
+		}
+	}
+
+	private buildAuditWhere(filter: Omit<SqliteAuditQuery, "limit" | "offset">): {
+		whereSql: string;
+		params: SQLInputValue[];
+	} {
+		const clauses: string[] = [];
+		const params: SQLInputValue[] = [];
+		if (filter.tool) {
+			clauses.push("tool_name = ?");
+			params.push(filter.tool);
+		}
+		if (filter.channel) {
+			clauses.push("channel_id = ?");
+			params.push(filter.channel);
+		}
+		if (filter.outcome) {
+			clauses.push("outcome = ?");
+			params.push(filter.outcome);
+		}
+		if (filter.decision) {
+			clauses.push("decision = ?");
+			params.push(filter.decision);
+		}
+		if (filter.since) {
+			clauses.push("ts >= ?");
+			params.push(filter.since);
+		}
+		if (filter.until) {
+			clauses.push("ts <= ?");
+			params.push(filter.until);
+		}
+		return {
+			whereSql: clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "",
+			params,
+		};
+	}
+
+	insertToolAudit(event: StoredToolAuditInput): void {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		this.db
+			.prepare(
+				`INSERT INTO tool_audit_events (
+					ts, run_id, channel_id, tool_call_id, tool_name, capabilities_json,
+					trust, decision, reason, approval_id, args_digest, args_summary,
+					outcome, exit_code, duration_ms, error_class
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			)
+			.run(
+				event.ts ?? new Date().toISOString(),
+				event.runId,
+				event.channelId,
+				event.toolCallId,
+				event.toolName,
+				JSON.stringify([...event.capabilities]),
+				event.trust,
+				event.decision,
+				event.reason ?? null,
+				event.approvalId ?? null,
+				event.argsDigest,
+				event.argsSummary,
+				event.outcome,
+				event.exitCode ?? null,
+				Math.max(0, Math.trunc(event.durationMs)),
+				event.errorClass ?? null,
+			);
+	}
+
+	queryToolAudit(filter: SqliteAuditQuery = {}): { records: AuditRecord[]; total: number } {
+		this.assertOpen();
+		const { whereSql, params } = this.buildAuditWhere(filter);
+		const countRow = this.db.prepare(`SELECT COUNT(*) AS cnt FROM tool_audit_events ${whereSql}`).get(...params) as
+			| { cnt?: number }
+			| undefined;
+		const total = asNumber(countRow?.cnt);
+
+		const limit = filter.limit !== undefined ? Math.max(1, Math.trunc(filter.limit)) : undefined;
+		const offset = filter.offset !== undefined ? Math.max(0, Math.trunc(filter.offset)) : 0;
+
+		let rows: Array<Record<string, unknown>>;
+		if (limit !== undefined) {
+			rows = this.db
+				.prepare(
+					`SELECT ts, run_id, tool_call_id, channel_id, tool_name, decision, outcome,
+						args_summary, reason, duration_ms, exit_code, error_class
+					FROM tool_audit_events ${whereSql}
+					ORDER BY id DESC
+					LIMIT ? OFFSET ?`,
+				)
+				.all(...params, limit, offset) as Array<Record<string, unknown>>;
+			rows.reverse();
+		} else {
+			rows = this.db
+				.prepare(
+					`SELECT ts, run_id, tool_call_id, channel_id, tool_name, decision, outcome,
+						args_summary, reason, duration_ms, exit_code, error_class
+					FROM tool_audit_events ${whereSql}
+					ORDER BY id ASC`,
+				)
+				.all(...params) as Array<Record<string, unknown>>;
+		}
+
+		const records: AuditRecord[] = rows.map((row) => ({
+			ts: asString(row.ts),
+			...(asOptionalString(row.run_id) ? { runId: asOptionalString(row.run_id) } : {}),
+			...(asOptionalString(row.tool_call_id) ? { toolCallId: asOptionalString(row.tool_call_id) } : {}),
+			channelId: asString(row.channel_id),
+			toolName: asString(row.tool_name),
+			decision: asString(row.decision),
+			outcome: asString(row.outcome),
+			...(asOptionalString(row.args_summary) ? { argsSummary: asOptionalString(row.args_summary) } : {}),
+			...(asOptionalString(row.reason) ? { reason: asOptionalString(row.reason) } : {}),
+			...(asOptionalNumber(row.duration_ms) !== undefined ? { durationMs: asOptionalNumber(row.duration_ms) } : {}),
+			...(asOptionalNumber(row.exit_code) !== undefined ? { exitCode: asOptionalNumber(row.exit_code) } : {}),
+			...(asOptionalString(row.error_class) ? { errorClass: asOptionalString(row.error_class) } : {}),
+		}));
+		return { records, total };
+	}
+
+	summarizeToolAudit(filter: Omit<SqliteAuditQuery, "limit" | "offset"> = {}): SqliteAuditSummary {
+		this.assertOpen();
+		const { whereSql, params } = this.buildAuditWhere(filter);
+		const agg = this.db
+			.prepare(`SELECT COUNT(*) AS cnt, COALESCE(AVG(duration_ms), 0) AS avg_dur FROM tool_audit_events ${whereSql}`)
+			.get(...params) as { cnt?: number; avg_dur?: number } | undefined;
+
+		const outcomeRows = this.db
+			.prepare(`SELECT outcome, COUNT(*) AS cnt FROM tool_audit_events ${whereSql} GROUP BY outcome`)
+			.all(...params) as Array<{ outcome?: string; cnt?: number }>;
+		const byOutcome: Record<string, number> = {};
+		for (const row of outcomeRows) {
+			if (row.outcome) byOutcome[row.outcome] = asNumber(row.cnt);
+		}
+
+		const decisionRows = this.db
+			.prepare(`SELECT decision, COUNT(*) AS cnt FROM tool_audit_events ${whereSql} GROUP BY decision`)
+			.all(...params) as Array<{ decision?: string; cnt?: number }>;
+		const byDecision: Record<string, number> = {};
+		for (const row of decisionRows) {
+			if (row.decision) byDecision[row.decision] = asNumber(row.cnt);
+		}
+
+		const toolRows = this.db
+			.prepare(
+				`SELECT tool_name, COUNT(*) AS cnt FROM tool_audit_events ${whereSql} GROUP BY tool_name ORDER BY cnt DESC, tool_name ASC LIMIT 10`,
+			)
+			.all(...params) as Array<{ tool_name?: string; cnt?: number }>;
+		const topTools = toolRows
+			.filter((row) => typeof row.tool_name === "string")
+			.map((row) => ({ toolName: row.tool_name!, count: asNumber(row.cnt) }));
+
+		return {
+			total: asNumber(agg?.cnt),
+			byOutcome,
+			byDecision,
+			topTools,
+			avgDurationMs: Number(asNumber(agg?.avg_dur).toFixed(2)),
+		};
+	}
+
+	insertRunEvent(event: StoredRunEventInput): void {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		this.db
+			.prepare(
+				`INSERT INTO run_events (
+					ts, type, channel_id, goal_id, attempt_id, cycle, duration_ms,
+					stop_reason, tool_calls, tool_errors, input_tokens, output_tokens, cost, detail
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			)
+			.run(
+				event.ts ?? new Date().toISOString(),
+				event.type,
+				event.channelId,
+				event.goalId ?? null,
+				event.attemptId ?? null,
+				event.cycle ?? null,
+				event.durationMs ?? null,
+				event.stopReason ?? null,
+				event.toolCalls ?? null,
+				event.toolErrors ?? null,
+				event.inputTokens ?? null,
+				event.outputTokens ?? null,
+				event.cost ?? null,
+				event.detail ?? null,
+			);
+	}
+
+	upsertInboxRecord(record: InboxRecord): void {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		this.db
+			.prepare(
+				`INSERT INTO inbox_ledger (
+					id, channel_id, status, revision, admission_order, fingerprint,
+					accepted_at, expires_at, attempts, updated_at, detail, payload_json
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(id) DO UPDATE SET
+					status = excluded.status,
+					revision = excluded.revision,
+					admission_order = excluded.admission_order,
+					expires_at = excluded.expires_at,
+					attempts = excluded.attempts,
+					updated_at = excluded.updated_at,
+					detail = excluded.detail,
+					payload_json = excluded.payload_json`,
+			)
+			.run(
+				record.id,
+				record.event.channel,
+				record.status,
+				record.revision ?? 0,
+				record.admissionOrder ?? null,
+				record.fingerprint,
+				record.acceptedAt,
+				record.expiresAt,
+				record.attempts,
+				Date.now(),
+				record.detail ?? null,
+				JSON.stringify(record),
+			);
+	}
+
+	compareAndSwapInboxStatus(
+		id: string,
+		expectedRevision: number,
+		nextStatus: InboxStatus,
+		detail?: string,
+	): { updated: boolean; currentRevision: number } {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		const result = this.db
+			.prepare(
+				`UPDATE inbox_ledger
+				SET status = ?, revision = revision + 1, updated_at = ?, detail = COALESCE(?, detail)
+				WHERE id = ? AND revision = ?`,
+			)
+			.run(nextStatus, Date.now(), detail ?? null, id, expectedRevision);
+		const row = this.db.prepare("SELECT revision FROM inbox_ledger WHERE id = ?").get(id) as
+			| { revision?: number }
+			| undefined;
+		return {
+			updated: result.changes === 1,
+			currentRevision: row ? asNumber(row.revision) : -1,
+		};
+	}
+
+	acquireChannelLease(
+		channelId: string,
+		ownerId: string,
+		ttlMs: number,
+		nowMs: number = Date.now(),
+	): ChannelLeaseResult {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		const expiresAt = nowMs + ttlMs;
+		this.db.exec("BEGIN IMMEDIATE;");
+		try {
+			const existing = this.db
+				.prepare("SELECT owner_id, fencing_token, expires_at FROM channel_leases WHERE channel_id = ?")
+				.get(channelId) as { owner_id?: string; fencing_token?: number; expires_at?: number } | undefined;
+
+			if (!existing) {
+				this.db
+					.prepare(
+						"INSERT INTO channel_leases (channel_id, owner_id, fencing_token, expires_at, heartbeat_at) VALUES (?, ?, 1, ?, ?)",
+					)
+					.run(channelId, ownerId, expiresAt, nowMs);
+				this.db.exec("COMMIT;");
+				return { acquired: true, fencingToken: 1, holder: ownerId, expiresAt };
+			}
+
+			const existingOwner = asString(existing.owner_id);
+			const existingExpiry = asNumber(existing.expires_at);
+			if (existingOwner !== ownerId && existingExpiry > nowMs) {
+				this.db.exec("COMMIT;");
+				return {
+					acquired: false,
+					holder: existingOwner,
+					expiresAt: existingExpiry,
+				};
+			}
+
+			const nextToken = asNumber(existing.fencing_token) + 1;
+			this.db
+				.prepare(
+					"UPDATE channel_leases SET owner_id = ?, fencing_token = ?, expires_at = ?, heartbeat_at = ? WHERE channel_id = ?",
+				)
+				.run(ownerId, nextToken, expiresAt, nowMs, channelId);
+			this.db.exec("COMMIT;");
+			return { acquired: true, fencingToken: nextToken, holder: ownerId, expiresAt };
+		} catch (error) {
+			try {
+				this.db.exec("ROLLBACK;");
+			} catch {}
+			throw error;
+		}
+	}
+
+	renewChannelLease(
+		channelId: string,
+		ownerId: string,
+		fencingToken: number,
+		ttlMs: number,
+		nowMs: number = Date.now(),
+	): boolean {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		const result = this.db
+			.prepare(
+				"UPDATE channel_leases SET expires_at = ?, heartbeat_at = ? WHERE channel_id = ? AND owner_id = ? AND fencing_token = ? AND expires_at > ?",
+			)
+			.run(nowMs + ttlMs, nowMs, channelId, ownerId, fencingToken, nowMs);
+		return result.changes === 1;
+	}
+
+	releaseChannelLease(channelId: string, ownerId: string, fencingToken: number): boolean {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		const result = this.db
+			.prepare("DELETE FROM channel_leases WHERE channel_id = ? AND owner_id = ? AND fencing_token = ?")
+			.run(channelId, ownerId, fencingToken);
+		return result.changes === 1;
+	}
+
+	getArchiveFileState(channelId: string, sourceFile: string): ArchiveFileState | undefined {
+		this.assertOpen();
+		const row = this.db
+			.prepare(
+				"SELECT dev, ino, byte_offset, chunk_count FROM archive_files WHERE channel_id = ? AND source_file = ?",
+			)
+			.get(channelId, sourceFile) as
+			| { dev?: number; ino?: number; byte_offset?: number; chunk_count?: number }
+			| undefined;
+		if (!row) return undefined;
+		return {
+			dev: asNumber(row.dev),
+			ino: asNumber(row.ino),
+			byteOffset: asNumber(row.byte_offset),
+			chunkCount: asNumber(row.chunk_count),
+		};
+	}
+
+	replaceArchiveFileChunks(
+		channelId: string,
+		sourceFile: string,
+		state: ArchiveFileState,
+		chunks: readonly ArchiveChunkRow[],
+	): void {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		this.db.exec("BEGIN IMMEDIATE;");
+		try {
+			this.db
+				.prepare("DELETE FROM archive_chunks WHERE channel_id = ? AND source_file = ?")
+				.run(channelId, sourceFile);
+			const insertChunk = this.db.prepare(
+				`INSERT INTO archive_chunks (channel_id, source_file, chunk_index, start_header, end_header, tokens, body)
+				VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			);
+			for (const chunk of chunks) {
+				insertChunk.run(
+					channelId,
+					sourceFile,
+					chunk.chunkIndex,
+					chunk.startHeader,
+					chunk.endHeader,
+					chunk.tokens,
+					chunk.body,
+				);
+			}
+			this.db
+				.prepare(
+					`INSERT INTO archive_files (channel_id, source_file, dev, ino, byte_offset, chunk_count, updated_at)
+					VALUES (?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT(channel_id, source_file) DO UPDATE SET
+						dev = excluded.dev,
+						ino = excluded.ino,
+						byte_offset = excluded.byte_offset,
+						chunk_count = excluded.chunk_count,
+						updated_at = excluded.updated_at`,
+				)
+				.run(channelId, sourceFile, state.dev, state.ino, state.byteOffset, state.chunkCount, Date.now());
+			this.db.exec("COMMIT;");
+		} catch (error) {
+			try {
+				this.db.exec("ROLLBACK;");
+			} catch {}
+			throw error;
+		}
+	}
+
+	appendArchiveFileChunks(
+		channelId: string,
+		sourceFile: string,
+		state: ArchiveFileState,
+		chunks: readonly ArchiveChunkRow[],
+	): void {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		this.db.exec("BEGIN IMMEDIATE;");
+		try {
+			const insertChunk = this.db.prepare(
+				`INSERT INTO archive_chunks (channel_id, source_file, chunk_index, start_header, end_header, tokens, body)
+				VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			);
+			for (const chunk of chunks) {
+				insertChunk.run(
+					channelId,
+					sourceFile,
+					chunk.chunkIndex,
+					chunk.startHeader,
+					chunk.endHeader,
+					chunk.tokens,
+					chunk.body,
+				);
+			}
+			this.db
+				.prepare(
+					`UPDATE archive_files
+					SET dev = ?, ino = ?, byte_offset = ?, chunk_count = ?, updated_at = ?
+					WHERE channel_id = ? AND source_file = ?`,
+				)
+				.run(state.dev, state.ino, state.byteOffset, state.chunkCount, Date.now(), channelId, sourceFile);
+			this.db.exec("COMMIT;");
+		} catch (error) {
+			try {
+				this.db.exec("ROLLBACK;");
+			} catch {}
+			throw error;
+		}
+	}
+
+	searchArchiveFts(channelId: string, ftsMatchExpr: string, limit: number): ArchiveFtsHit[] {
+		this.assertOpen();
+		const boundedLimit = Math.max(1, Math.min(100, Math.trunc(limit)));
+		const rows = this.db
+			.prepare(
+				`SELECT c.source_file, c.chunk_index, c.start_header, c.end_header, c.body,
+					bm25(archive_chunks_fts) AS rank
+				FROM archive_chunks_fts
+				JOIN archive_chunks c ON c.id = archive_chunks_fts.rowid
+				WHERE c.channel_id = ? AND archive_chunks_fts MATCH ?
+				ORDER BY rank ASC, c.chunk_index ASC
+				LIMIT ?`,
+			)
+			.all(channelId, ftsMatchExpr, boundedLimit) as Array<Record<string, unknown>>;
+
+		return rows.map((row) => ({
+			sourceFile: asString(row.source_file),
+			chunkIndex: asNumber(row.chunk_index),
+			startHeader: asString(row.start_header),
+			endHeader: asString(row.end_header),
+			body: asString(row.body),
+			rank: asNumber(row.rank),
+		}));
+	}
+
+	stats(): SqliteStoreStats {
+		this.assertOpen();
+		const versionRow = this.db
+			.prepare("SELECT COALESCE(MAX(version), 0) AS current_version FROM schema_migrations")
+			.get() as { current_version?: number } | undefined;
+		const journalRow = this.db.prepare("PRAGMA journal_mode").get() as { journal_mode?: string } | undefined;
+		const countTable = (table: string): number => {
+			const row = this.db.prepare(`SELECT COUNT(*) AS cnt FROM ${table}`).get() as { cnt?: number } | undefined;
+			return asNumber(row?.cnt);
+		};
+		return {
+			dbPath: this.dbPath,
+			schemaVersion: asNumber(versionRow?.current_version),
+			journalMode: asString(journalRow?.journal_mode) || "unknown",
+			counts: {
+				toolAuditEvents: countTable("tool_audit_events"),
+				runEvents: countTable("run_events"),
+				inboxLedger: countTable("inbox_ledger"),
+				channelLeases: countTable("channel_leases"),
+				archiveChunks: countTable("archive_chunks"),
+			},
+		};
+	}
+
+	close(): void {
+		if (this.closed) return;
+		this.closed = true;
+		this.db.close();
+	}
+}

@@ -1,4 +1,4 @@
-import { appendManagedAudit } from "./audit/storage.js";
+import { appendManagedAudit, getAuditSqliteSink } from "./audit/storage.js";
 import type { ModelAttempt } from "./model-router.js";
 import { redactDiagnosticValue } from "./redaction.js";
 
@@ -42,9 +42,26 @@ export interface RunAuditEvent {
 }
 
 export function appendAuditEvent(workspaceDir: string, event: RunAuditEvent): void {
-	appendManagedAudit(
-		workspaceDir,
-		"runs.jsonl",
-		`${JSON.stringify(redactDiagnosticValue({ ...event, timestamp: new Date().toISOString() }))}\n`,
-	);
+	const ts = new Date().toISOString();
+	const redacted = redactDiagnosticValue({ ...event, timestamp: ts }) as Record<string, unknown>;
+	appendManagedAudit(workspaceDir, "runs.jsonl", `${JSON.stringify(redacted)}\n`);
+	const sink = getAuditSqliteSink(workspaceDir);
+	if (sink) {
+		sink.insertRunEvent({
+			ts,
+			type: event.type,
+			channelId: typeof redacted.channelId === "string" ? redacted.channelId : event.channelId,
+			goalId: typeof redacted.goalId === "string" ? redacted.goalId : undefined,
+			attemptId: typeof redacted.attemptId === "string" ? redacted.attemptId : undefined,
+			cycle: typeof redacted.cycle === "number" ? redacted.cycle : undefined,
+			durationMs: typeof redacted.durationMs === "number" ? redacted.durationMs : undefined,
+			stopReason: typeof redacted.stopReason === "string" ? redacted.stopReason : undefined,
+			toolCalls: typeof redacted.toolCalls === "number" ? redacted.toolCalls : undefined,
+			toolErrors: typeof redacted.toolErrors === "number" ? redacted.toolErrors : undefined,
+			inputTokens: typeof redacted.inputTokens === "number" ? redacted.inputTokens : undefined,
+			outputTokens: typeof redacted.outputTokens === "number" ? redacted.outputTokens : undefined,
+			cost: typeof redacted.cost === "number" ? redacted.cost : undefined,
+			detail: typeof redacted.detail === "string" ? redacted.detail : undefined,
+		});
+	}
 }

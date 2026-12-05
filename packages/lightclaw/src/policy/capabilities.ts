@@ -4,9 +4,17 @@
  * 能力由代码声明，不由模型自述；裁决只在这里给出的集合上做判断。
  */
 
-export type ToolCapability = "fs:read" | "fs:write" | "exec" | "upload" | "goal:control";
+export type ToolCapability = "fs:read" | "fs:write" | "exec" | "upload" | "goal:control" | "mcp:read" | "mcp:write";
 
-export const ALL_CAPABILITIES: readonly ToolCapability[] = ["fs:read", "fs:write", "exec", "upload", "goal:control"];
+export const ALL_CAPABILITIES: readonly ToolCapability[] = [
+	"fs:read",
+	"fs:write",
+	"exec",
+	"upload",
+	"goal:control",
+	"mcp:read",
+	"mcp:write",
+];
 
 /** 工具名到能力的映射。未登记的工具在裁决阶段直接拒绝。 */
 export const TOOL_CAPABILITIES: Readonly<Record<string, readonly ToolCapability[]>> = {
@@ -17,6 +25,7 @@ export const TOOL_CAPABILITIES: Readonly<Record<string, readonly ToolCapability[
 	attach: ["upload", "fs:read"],
 	memory_search: ["fs:read"],
 	memory_lint: ["fs:read"],
+	memory_upsert: ["fs:write", "fs:read"],
 	goal_progress: ["goal:control"],
 	goal_complete: ["goal:control"],
 };
