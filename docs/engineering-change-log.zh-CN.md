@@ -3933,3 +3933,32 @@ LightClaw 原有 `packages/lightclaw/Dockerfile` 仅是工具沙箱容器（Alpi
 
 实际边界：
 - 本次测试中 SQL 实库运行于 SQLite v3，MySQL 8 通过 mock pool 覆盖 `ER_DUP_ENTRY` 与 `FOR UPDATE` 分支及迁移文件校验；真实 `mysql:8.4` 容器端到端建表与 `002_idempotency_keys.sql` 运行将在子项 5 联调 Docker Compose 时一并实测。
+
+
+# 2026-12-05（十一）：第二阶段子项 4 — HTTP/SSE/连接池 Prometheus 指标与单实例用户令牌桶限流
+
+问题与动机：
+为了在单机压测与线上排障中精准观测请求延迟分位（P50/P95/P99）、活跃 SSE 长连接数、MySQL 8 连接池队列背压以及幂等/限流命中情况，同时让单实例压测具备可控的用户级令牌桶限流开关，需要扩展指标体系并打通单实例限流链路。
+
+核心实现：
+1. **HTTP / SSE / 幂等 / 限流 Prometheus 指标与路由归一化**（`src/ops/metrics.ts`、`src/ops/server.ts`、`src/runtime.ts`）：
+   - 注册 `lightclaw_http_requests_total{method,route,status}`、`lightclaw_http_request_duration_seconds{method,route,status}`、`lightclaw_sse_active_connections`、`lightclaw_db_pool_connections{state}`、`lightclaw_db_pool_enqueued_total`、`lightclaw_rate_limit_hits_total{result}`、`lightclaw_idempotency_hits_total{outcome}`。
+   - 新增 `normalizeHttpRoute(pathname)`，将具体 `session_id` 统一收敛为 `/api/v1/sessions/:id` 与 `/api/v1/sessions/:id/messages`、未知路径收敛为 `/unknown`，避免 Prometheus `route` 标签高基数爆炸；`handleRequest` 与 `handleNodeHttp` 共享核心 `dispatchRequest`，保证每次真实请求只统计一次耗时与计数。
+   - SSE 流式响应建立时原子递增 `lightclaw_sse_active_connections`，`finally` 中递减并钳位 `>= 0`。
+2. **`mysql2` 公开事件连接池统计**（`src/storage/session-repository.ts`、`src/storage/mysql-store.ts`）：
+   - 仅监听 `mysql2` 连接池公开事件（`connection`、`acquire`、`release`、`enqueue` 以及连接对象的 `end`/`error`）维护 `liveConnections`、`activeConnections` 与累计计数，**绝不读取** `_allConnections` 等私有字段；同步暴露到 `healthCheck().detail.pool`、`/api/v1/status` 与 `/metrics`。
+3. **单实例按 `user_id` 令牌桶限流**（`src/http/rate-limit.ts`、`src/config.ts`、`src/http/protocol.ts`、`src/http/openapi.ts`）：
+   - 新增 `HttpUserRateLimiter` 接口及单实例实现 `InMemoryUserRateLimiter`（复用 `TokenBucketLimiter`）；支持通过 `LIGHTCLAW_RATE_LIMIT_ENABLED`（默认 `false`）、`LIGHTCLAW_RATE_LIMIT_CAPACITY`（默认 `20`）、`LIGHTCLAW_RATE_LIMIT_REFILL_PER_SEC`（默认 `5`）启停和调参。
+   - 超限返回统一错误信封 `429 RATE_LIMITED`，携带 `Retry-After` 与 `X-RateLimit-Limit` / `X-RateLimit-Remaining` 响应头，并在 OpenAPI 文档补齐 `429` 声明。
+
+影响文件：
+- 新增：`packages/lightclaw/src/http/rate-limit.ts`
+- 修改：`packages/lightclaw/src/{config.ts,http/protocol.ts,http/openapi.ts,ops/metrics.ts,ops/server.ts,runtime.ts,storage/session-repository.ts,storage/mysql-store.ts}`、`packages/lightclaw/test/{ops-server.test.ts,session-storage.test.ts}`、`packages/lightclaw/CHANGELOG.md`、`docs/engineering-change-log.zh-CN.md`
+
+验证命令与观测结果：
+1. `npm run check`（仓库根目录）：退出码 `0`（Biome 检查 794 个文件 0 错误/0 警告、`tsgo --noEmit`、`check:browser-smoke`、`packages/web-ui` 检查全部通过）。
+2. `cd packages/lightclaw && TMPDIR=/private/tmp npx tsx ../../node_modules/vitest/dist/cli.js --run test/sqlite-store.test.ts test/session-storage.test.ts test/http-protocol-auth.test.ts test/http-session-api.test.ts test/ops-server.test.ts`：退出码 `0`，`Test Files 5 passed (5)`、`Tests 34 passed (34)`。
+   - 新增覆盖：`EventEmitter` 驱动的 `MysqlSessionRepository.getPoolMetrics()` 公开事件计数测试、`normalizeHttpRoute` 归一化与 `/metrics` 无原始 UUID 断言、`InMemoryUserRateLimiter` 跨用户独立令牌桶 + `429 Retry-After` 响应头、幂等命中指标与真实 TCP SSE 子进程期间 `lightclaw_sse_active_connections=1 -> 0` 实时变化及单次 HTTP 计数验证。
+
+实际边界：
+- 本步单测验证了单实例内存令牌桶限流与连接池事件计数；真实 MySQL 8 连接池在并发下的 `active`/`idle`/`enqueue` 与开关限流压测对比将在子项 5 执行；跨实例共享 Redis Lua 限流留待第二批（子项 3）。

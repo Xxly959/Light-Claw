@@ -107,6 +107,9 @@ export interface LightClawConfig {
 	httpApiKeys?: Record<string, string>;
 	idempotencyTtlMs?: number;
 	idempotencyLeaseMs?: number;
+	httpRateLimitEnabled?: boolean;
+	httpRateLimitCapacity?: number;
+	httpRateLimitRefillPerSec?: number;
 }
 
 function splitList(value: string | undefined): string[] {
@@ -431,6 +434,15 @@ function loadBase(env: NodeJS.ProcessEnv = process.env): LightClawConfig {
 			"LIGHTCLAW_IDEMPOTENCY_LEASE_MS",
 			3_600_000,
 		),
+		httpRateLimitEnabled: optionalBoolean(env.LIGHTCLAW_RATE_LIMIT_ENABLED, false, "LIGHTCLAW_RATE_LIMIT_ENABLED"),
+		httpRateLimitCapacity: positiveInteger(
+			env.LIGHTCLAW_RATE_LIMIT_CAPACITY,
+			20,
+			"LIGHTCLAW_RATE_LIMIT_CAPACITY",
+			100_000,
+		),
+		httpRateLimitRefillPerSec:
+			positiveNumber(env.LIGHTCLAW_RATE_LIMIT_REFILL_PER_SEC, "LIGHTCLAW_RATE_LIMIT_REFILL_PER_SEC", 0, false) ?? 5,
 	};
 }
 

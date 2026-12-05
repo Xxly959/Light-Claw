@@ -34,6 +34,7 @@ export class HttpApiError extends Error {
 		readonly code: HttpErrorCode,
 		message: string,
 		readonly details?: unknown,
+		readonly headers?: Record<string, string>,
 	) {
 		super(message);
 		this.name = "HttpApiError";
@@ -96,7 +97,11 @@ export function envelopeError(
 
 export function toErrorResponse(error: unknown, requestId: string): HttpJsonResult {
 	if (error instanceof HttpApiError) {
-		return envelopeError(error.status, error.code, requestId, error.message, error.details);
+		const base = envelopeError(error.status, error.code, requestId, error.message, error.details);
+		if (error.headers) {
+			return { ...base, headers: { ...base.headers, ...error.headers } };
+		}
+		return base;
 	}
 	const message = error instanceof Error ? error.message : String(error);
 	return envelopeError(500, "INTERNAL_ERROR", requestId, message || "Internal server error");

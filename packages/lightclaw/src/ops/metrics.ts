@@ -70,6 +70,21 @@ export class MetricsRegistry {
 		this.registerGauge("lightclaw_event_loop_lag_seconds", "Node.js event loop p99 lag in seconds");
 		this.registerGauge("lightclaw_process_resident_memory_bytes", "Resident set size in bytes");
 		this.registerGauge("lightclaw_process_uptime_seconds", "Process uptime in seconds");
+		this.registerCounter(
+			"lightclaw_http_requests_total",
+			"Total HTTP requests by method, route template, and status",
+		);
+		this.registerHistogram(
+			"lightclaw_http_request_duration_seconds",
+			"HTTP request duration in seconds by method, route template, and status",
+			[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 15, 30, 60],
+		);
+		this.registerGauge("lightclaw_sse_active_connections", "Currently active SSE streaming connections");
+		this.registerGauge("lightclaw_db_pool_connections", "MySQL connection pool connection counts by state");
+		this.registerCounter("lightclaw_db_pool_enqueued_total", "Total MySQL pool connection wait enqueue events");
+		this.registerCounter("lightclaw_rate_limit_hits_total", "Total HTTP rate-limiter checks by result");
+		this.registerCounter("lightclaw_idempotency_hits_total", "Total HTTP Idempotency-Key lookups by outcome");
+		this.setGauge("lightclaw_sse_active_connections", 0);
 	}
 
 	registerCounter(name: string, help: string): void {

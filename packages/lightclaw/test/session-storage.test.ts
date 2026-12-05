@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -759,5 +760,73 @@ describe("SessionRepository 幂等键生命周期、租约接管与 TTL 清理",
 			}),
 		).toEqual({ outcome: "replay", httpStatus: 200, responseJson: '{"ok":true}' });
 		expect(ops.some((sql) => sql.includes("FOR UPDATE"))).toBe(true);
+	});
+
+	it("MysqlSessionRepository 仅通过公开连接池事件统计 total/active/idle/enqueue，不读取私有字段", () => {
+		const emitter = new EventEmitter();
+		const conn1 = new EventEmitter();
+		const conn2 = new EventEmitter();
+		const pool: MysqlPoolLike = {
+			execute: async () => [[], []],
+			query: async () => [[], []],
+			getConnection: async () => {
+				throw new Error("unused");
+			},
+			end: async () => {},
+			on: (event, listener) => {
+				emitter.on(event, listener);
+				return emitter;
+			},
+		};
+
+		const repo = new MysqlSessionRepository({ config: { connectionLimit: 12 }, pool });
+		expect(repo.getPoolMetrics()).toEqual({
+			connectionLimit: 12,
+			total: 0,
+			active: 0,
+			idle: 0,
+			enqueuedTotal: 0,
+			acquiredTotal: 0,
+			releasedTotal: 0,
+		});
+
+		emitter.emit("connection", conn1);
+		emitter.emit("acquire", conn1);
+		emitter.emit("connection", conn2);
+		emitter.emit("acquire", conn2);
+		emitter.emit("enqueue");
+		expect(repo.getPoolMetrics()).toEqual({
+			connectionLimit: 12,
+			total: 2,
+			active: 2,
+			idle: 0,
+			enqueuedTotal: 1,
+			acquiredTotal: 2,
+			releasedTotal: 0,
+		});
+
+		emitter.emit("release", conn1);
+		expect(repo.getPoolMetrics()).toEqual({
+			connectionLimit: 12,
+			total: 2,
+			active: 1,
+			idle: 1,
+			enqueuedTotal: 1,
+			acquiredTotal: 2,
+			releasedTotal: 1,
+		});
+
+		// 连接关闭或报错销毁时自动从存活集合中移除
+		conn1.emit("end");
+		conn2.emit("error", new Error("broken pipe"));
+		expect(repo.getPoolMetrics()).toEqual({
+			connectionLimit: 12,
+			total: 0,
+			active: 0,
+			idle: 0,
+			enqueuedTotal: 1,
+			acquiredTotal: 2,
+			releasedTotal: 1,
+		});
 	});
 });

@@ -17,6 +17,7 @@ import {
 	INTERRUPTED_MESSAGE_CONTENT,
 	type MessageRecord,
 	type MessageRole,
+	type MysqlPoolMetricsSnapshot,
 	normalizePageLimit,
 	type ReconciledInterruptedSession,
 	type ReleaseIdempotencyInput,
@@ -36,6 +37,7 @@ export interface MysqlConnectionLike {
 	commit(): Promise<void>;
 	rollback(): Promise<void>;
 	release(): void;
+	once?(event: string, listener: (...args: unknown[]) => void): unknown;
 }
 
 export interface MysqlPoolLike {
@@ -43,6 +45,7 @@ export interface MysqlPoolLike {
 	query(sql: string, values?: MysqlParams): Promise<[unknown, unknown]>;
 	getConnection(): Promise<MysqlConnectionLike>;
 	end(): Promise<void>;
+	on?(event: "connection" | "acquire" | "release" | "enqueue", listener: (...args: unknown[]) => void): unknown;
 }
 
 export interface MysqlStoreConfig {
@@ -206,6 +209,12 @@ export class MysqlSessionRepository implements SessionRepository {
 	private readonly ownsPool: boolean;
 	private readonly migrationsDir: string;
 	private readonly connectionLimit: number;
+	private readonly liveConnections = new Set<unknown>();
+	private readonly activeConnections = new Set<unknown>();
+	private readonly trackedConnections = new WeakSet<object>();
+	private enqueuedTotal = 0;
+	private acquiredTotal = 0;
+	private releasedTotal = 0;
 	private initialized = false;
 	private closed = false;
 
@@ -221,6 +230,65 @@ export class MysqlSessionRepository implements SessionRepository {
 			this.connectionLimit = poolOptions.connectionLimit ?? 10;
 		}
 		this.migrationsDir = options.migrationsDir ?? options.config?.migrationsDir ?? DEFAULT_MIGRATIONS_DIR;
+		this.attachPoolEventListeners();
+	}
+
+	private trackConnectionLifecycle(conn: unknown): void {
+		if (!conn || typeof conn !== "object" || this.trackedConnections.has(conn)) {
+			return;
+		}
+		this.trackedConnections.add(conn);
+		const emitter = conn as { once?: (event: string, listener: () => void) => unknown };
+		if (typeof emitter.once === "function") {
+			const onClosed = () => {
+				this.liveConnections.delete(conn);
+				this.activeConnections.delete(conn);
+			};
+			emitter.once("end", onClosed);
+			emitter.once("error", onClosed);
+		}
+	}
+
+	/** 仅通过 mysql2 公开连接池事件（connection/acquire/release/enqueue）统计池状态，不读取私有内部字段。 */
+	private attachPoolEventListeners(): void {
+		if (typeof this.pool.on !== "function") return;
+		this.pool.on("connection", (conn: unknown) => {
+			if (conn !== undefined) {
+				this.liveConnections.add(conn);
+				this.trackConnectionLifecycle(conn);
+			}
+		});
+		this.pool.on("acquire", (conn: unknown) => {
+			if (conn !== undefined) {
+				this.liveConnections.add(conn);
+				this.activeConnections.add(conn);
+				this.trackConnectionLifecycle(conn);
+			}
+			this.acquiredTotal += 1;
+		});
+		this.pool.on("release", (conn: unknown) => {
+			if (conn !== undefined) {
+				this.activeConnections.delete(conn);
+			}
+			this.releasedTotal += 1;
+		});
+		this.pool.on("enqueue", () => {
+			this.enqueuedTotal += 1;
+		});
+	}
+
+	getPoolMetrics(): MysqlPoolMetricsSnapshot {
+		const total = this.liveConnections.size;
+		const active = this.activeConnections.size;
+		return {
+			connectionLimit: this.connectionLimit,
+			total,
+			active,
+			idle: Math.max(0, total - active),
+			enqueuedTotal: this.enqueuedTotal,
+			acquiredTotal: this.acquiredTotal,
+			releasedTotal: this.releasedTotal,
+		};
 	}
 
 	private assertOpen(): void {
@@ -783,7 +851,7 @@ export class MysqlSessionRepository implements SessionRepository {
 			return {
 				driver: "mysql",
 				ok: true,
-				detail: { connectionLimit: this.connectionLimit },
+				detail: { connectionLimit: this.connectionLimit, pool: this.getPoolMetrics() },
 			};
 		} catch (error) {
 			return {

@@ -35,6 +35,7 @@ import {
 import { GoalStore } from "./goals/store.js";
 import { HttpApiKeyAuthenticator } from "./http/auth.js";
 import { buildOpenApiDocument, renderOfflineDocsHtml } from "./http/openapi.js";
+import { InMemoryUserRateLimiter } from "./http/rate-limit.js";
 import { HttpSessionService } from "./http/session-service.js";
 import { CacheCapacityError, IdleResourceCache } from "./idle-cache.js";
 import * as log from "./log.js";
@@ -929,12 +930,32 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 	if (sessionService) {
 		await sessionService.reconcileInterruptedSessions();
 	}
+	let lastSyncedPoolEnqueued = 0;
+	const syncPoolMetrics = () => {
+		const snap = sessionRepository?.getPoolMetrics?.();
+		if (!snap) return;
+		metrics.setGauge("lightclaw_db_pool_connections", snap.total, { state: "total" });
+		metrics.setGauge("lightclaw_db_pool_connections", snap.active, { state: "active" });
+		metrics.setGauge("lightclaw_db_pool_connections", snap.idle, { state: "idle" });
+		const delta = snap.enqueuedTotal - lastSyncedPoolEnqueued;
+		if (delta > 0) {
+			metrics.incCounter("lightclaw_db_pool_enqueued_total", {}, delta);
+			lastSyncedPoolEnqueued = snap.enqueuedTotal;
+		}
+	};
+	const httpRateLimiter = config.httpRateLimitEnabled
+		? new InMemoryUserRateLimiter({
+				capacity: config.httpRateLimitCapacity ?? 20,
+				refillPerSecond: config.httpRateLimitRefillPerSec ?? 5,
+			})
+		: undefined;
 	const opsServer =
 		config.opsPort !== undefined
 			? new OpsHttpServer({
 					host: config.opsHost,
 					port: config.opsPort,
 					authToken: config.opsAuthToken,
+					metrics,
 					getHealth: () => ({
 						ok: !stopping,
 						detail: {
@@ -965,10 +986,12 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 						scheduler: scheduler.snapshot(),
 						governor: providerGovernor.snapshot(),
 						sqlite: sqliteStore?.stats() ?? null,
+						dbPool: sessionRepository?.getPoolMetrics?.() ?? null,
 						routers: [...sharedModelRouters.values()].map((router) => router.stateSnapshot()),
 					}),
 					getMetrics: () => {
 						syncSchedulerMetrics();
+						syncPoolMetrics();
 						for (const item of mcpManager?.status() ?? []) {
 							metrics.setGauge("lightclaw_mcp_servers_status", item.status === "connected" ? 1 : 0, {
 								server: item.serverId,
@@ -990,6 +1013,7 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 								service: sessionService,
 								openApiDoc: buildOpenApiDocument(),
 								docsHtml: renderOfflineDocsHtml(),
+								rateLimiter: httpRateLimiter,
 							}
 						: undefined,
 				})

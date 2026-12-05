@@ -116,6 +116,16 @@ export interface SessionRepositoryHealth {
 	detail?: Record<string, unknown>;
 }
 
+export interface MysqlPoolMetricsSnapshot {
+	connectionLimit: number;
+	total: number;
+	active: number;
+	idle: number;
+	enqueuedTotal: number;
+	acquiredTotal: number;
+	releasedTotal: number;
+}
+
 export interface SessionRepository {
 	readonly driver: "sqlite" | "mysql";
 	init(): Promise<void>;
@@ -138,6 +148,7 @@ export interface SessionRepository {
 	releaseIdempotency(input: ReleaseIdempotencyInput): Promise<boolean>;
 	purgeExpiredIdempotencyKeys(now?: Date): Promise<number>;
 	reconcileInterruptedSessions(): Promise<ReconciledInterruptedSession[]>;
+	getPoolMetrics?(): MysqlPoolMetricsSnapshot;
 	healthCheck(): Promise<SessionRepositoryHealth>;
 	close(): Promise<void>;
 }

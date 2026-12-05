@@ -14,6 +14,7 @@ import {
 	resolveRequestId,
 	toErrorResponse,
 } from "../http/protocol.js";
+import type { HttpUserRateLimiter } from "../http/rate-limit.js";
 import {
 	CreateSessionBodySchema,
 	parseCursorLimitParam,
@@ -25,6 +26,7 @@ import type { HttpSessionService, SendSessionMessageResult, SessionStreamEvent }
 import type { McpServerSnapshot } from "../mcp/types.js";
 import { InvalidCursorError } from "../storage/session-repository.js";
 import type { SqliteAuditQuery, SqliteAuditSummary } from "../storage/sqlite-store.js";
+import type { MetricsRegistry } from "./metrics.js";
 
 export interface OpsHttpRequest {
 	method: string;
@@ -45,12 +47,14 @@ export interface HttpSessionApiMount {
 	openApiDoc: Record<string, unknown>;
 	docsHtml: string;
 	maxBodyBytes?: number;
+	rateLimiter?: HttpUserRateLimiter;
 }
 
 export interface OpsServerOptions {
 	host?: string;
 	port: number;
 	authToken?: string;
+	metrics?: MetricsRegistry;
 	getHealth: () => { ok: boolean; detail: Record<string, unknown> };
 	getReady: () =>
 		| { ready: boolean; detail: Record<string, unknown> }
@@ -191,12 +195,36 @@ function matchSessionRoute(
 	return { kind: "item", sessionId: decodeURIComponent(rest) };
 }
 
+/** 归一化路由模板，防止 Prometheus route 标签因 session_id 基数爆炸。 */
+export function normalizeHttpRoute(pathname: string): string {
+	switch (pathname) {
+		case "/healthz":
+		case "/readyz":
+		case "/metrics":
+		case "/openapi.json":
+		case "/docs":
+		case "/api/v1/status":
+		case "/api/v1/audit":
+		case "/api/v1/mcp":
+		case "/api/v1/sessions":
+			return pathname;
+		default: {
+			const route = matchSessionRoute(pathname);
+			if (!route) return "/unknown";
+			if (route.kind === "collection") return "/api/v1/sessions";
+			if (route.kind === "item") return "/api/v1/sessions/:id";
+			return "/api/v1/sessions/:id/messages";
+		}
+	}
+}
+
 export class OpsHttpServer {
 	private readonly host: string;
 	private readonly port: number;
 	private readonly authToken: string | undefined;
 	private server: Server | undefined;
 	private boundPort: number | undefined;
+	private activeSseConnections = 0;
 
 	constructor(private readonly options: OpsServerOptions) {
 		this.host = options.host?.trim() || "127.0.0.1";
@@ -240,6 +268,64 @@ export class OpsHttpServer {
 		return actor;
 	}
 
+	private async authenticateAndRateLimitSessionActor(
+		headers: Record<string, string | string[] | undefined>,
+	): Promise<{ actor: AuthenticatedHttpActor; rateLimitHeaders?: Record<string, string> }> {
+		const actor = this.authenticateSessionActor(headers);
+		const mount = this.options.sessionApi;
+		if (!mount?.rateLimiter) {
+			return { actor };
+		}
+		const decision = await mount.rateLimiter.consume(actor.userId);
+		this.options.metrics?.incCounter("lightclaw_rate_limit_hits_total", {
+			result: decision.allowed ? "allowed" : "rejected",
+		});
+		const rlHeaders: Record<string, string> = {
+			"X-RateLimit-Limit": String(decision.limit),
+			"X-RateLimit-Remaining": String(Math.max(0, decision.remaining)),
+		};
+		if (!decision.allowed) {
+			const retryAfter = String(decision.retryAfterSeconds ?? 1);
+			throw new HttpApiError(
+				429,
+				"RATE_LIMITED",
+				"请求过于频繁，请稍后再试",
+				{ retry_after_seconds: decision.retryAfterSeconds ?? 1, limit: decision.limit },
+				{ ...rlHeaders, "Retry-After": retryAfter },
+			);
+		}
+		return { actor, rateLimitHeaders: rlHeaders };
+	}
+
+	private observeHttpMetric(method: string, pathname: string, status: number, startedAtMs: number): void {
+		const metrics = this.options.metrics;
+		if (!metrics) return;
+		const labels = {
+			method: method.toUpperCase(),
+			route: normalizeHttpRoute(pathname),
+			status: String(status),
+		};
+		metrics.incCounter("lightclaw_http_requests_total", labels);
+		metrics.observeHistogram(
+			"lightclaw_http_request_duration_seconds",
+			Math.max(0, (performance.now() - startedAtMs) / 1000),
+			labels,
+		);
+	}
+
+	private recordIdempotencyMetric(outcome: PostMessagesExecution["idempotencyOutcome"] | undefined): void {
+		if (!outcome || !this.options.metrics) return;
+		this.options.metrics.incCounter("lightclaw_idempotency_hits_total", { outcome });
+	}
+
+	private applyHeaders(response: OpsHttpResponse, extraHeaders?: Record<string, string>): OpsHttpResponse {
+		if (!extraHeaders || Object.keys(extraHeaders).length === 0) return response;
+		return {
+			...response,
+			headers: { ...response.headers, ...extraHeaders },
+		};
+	}
+
 	private async executePostMessages(options: {
 		headers: Record<string, string | string[] | undefined>;
 		rawBody: string | undefined;
@@ -260,7 +346,7 @@ export class OpsHttpServer {
 		}
 
 		try {
-			const actor = this.authenticateSessionActor(options.headers);
+			const { actor, rateLimitHeaders } = await this.authenticateAndRateLimitSessionActor(options.headers);
 			const sessionId = validateSessionIdParam(options.sessionId);
 			const maxBytes = mount.maxBodyBytes ?? DEFAULT_MAX_JSON_BODY_BYTES;
 			const rawText = options.rawBody ?? "";
@@ -294,33 +380,42 @@ export class OpsHttpServer {
 				});
 
 				if (idem.outcome === "mismatch") {
+					this.recordIdempotencyMetric("mismatch");
 					return {
 						idempotencyOutcome: "mismatch",
 						streamed: false,
-						response: envelopeError(
-							422,
-							"UNPROCESSABLE_ENTITY",
-							options.requestId,
-							"Idempotency-Key 已绑定不同请求内容",
+						response: this.applyHeaders(
+							envelopeError(
+								422,
+								"UNPROCESSABLE_ENTITY",
+								options.requestId,
+								"Idempotency-Key 已绑定不同请求内容",
+							),
+							rateLimitHeaders,
 						),
 					};
 				}
 
 				if (idem.outcome === "in_progress") {
+					this.recordIdempotencyMetric("conflict");
 					return {
 						idempotencyOutcome: "conflict",
 						streamed: false,
-						response: envelopeError(409, "CONFLICT", options.requestId, "相同 Idempotency-Key 的请求正在执行中", {
-							lease_expires_at: idem.leaseExpiresAt,
-						}),
+						response: this.applyHeaders(
+							envelopeError(409, "CONFLICT", options.requestId, "相同 Idempotency-Key 的请求正在执行中", {
+								lease_expires_at: idem.leaseExpiresAt,
+							}),
+							rateLimitHeaders,
+						),
 					};
 				}
 
 				if (idem.outcome === "replay") {
+					this.recordIdempotencyMetric("replay");
 					if (idem.httpStatus === 200 && wantsStream) {
 						const frames = buildSseReplayFrames(idem.responseJson, options.requestId);
 						if (options.streamWriter) {
-							options.streamWriter.begin({ "X-Idempotency-Replayed": "true" });
+							options.streamWriter.begin({ ...rateLimitHeaders, "X-Idempotency-Replayed": "true" });
 							for (const frame of frames) {
 								options.streamWriter.writeFrame(frame);
 							}
@@ -336,6 +431,7 @@ export class OpsHttpServer {
 									"Cache-Control": "no-cache, no-transform",
 									"X-Request-Id": options.requestId,
 									"X-Idempotency-Replayed": "true",
+									...rateLimitHeaders,
 								},
 								body: frames.map(formatSseFrame).join(""),
 							},
@@ -351,6 +447,7 @@ export class OpsHttpServer {
 								"Cache-Control": "no-store",
 								"X-Request-Id": options.requestId,
 								"X-Idempotency-Replayed": "true",
+								...rateLimitHeaders,
 							},
 							body: idem.responseJson,
 						},
@@ -358,12 +455,13 @@ export class OpsHttpServer {
 				}
 
 				idempotencyOutcome = "miss";
+				this.recordIdempotencyMetric("miss");
 				try {
 					const parsed = parseJsonBody(options.rawBody, maxBytes);
 					validatedBody = validateSchema(SendMessageBodySchema, parsed);
 				} catch (error) {
 					if (error instanceof HttpApiError && error.status >= 400 && error.status < 500) {
-						const errRes = toErrorResponse(error, options.requestId);
+						const errRes = this.applyHeaders(toErrorResponse(error, options.requestId), rateLimitHeaders);
 						await mount.service.completeIdempotency({
 							userId: actor.userId,
 							idempotencyKey,
@@ -403,7 +501,7 @@ export class OpsHttpServer {
 			let streamStarted = false;
 			const bufferedFrames: SessionStreamEvent[] = [];
 			if (wantsStream && options.streamWriter) {
-				options.streamWriter.begin();
+				options.streamWriter.begin(rateLimitHeaders);
 				streamStarted = true;
 			}
 
@@ -452,6 +550,7 @@ export class OpsHttpServer {
 								"Content-Type": "text/event-stream; charset=utf-8",
 								"Cache-Control": "no-cache, no-transform",
 								"X-Request-Id": options.requestId,
+								...rateLimitHeaders,
 							},
 							body: bufferedFrames.map(formatSseFrame).join(""),
 						},
@@ -460,7 +559,7 @@ export class OpsHttpServer {
 				return {
 					idempotencyOutcome,
 					streamed: false,
-					response: envelopeSuccess(200, options.requestId, result),
+					response: this.applyHeaders(envelopeSuccess(200, options.requestId, result), rateLimitHeaders),
 				};
 			} catch (error) {
 				if (idempotencyKey && leaseOwner && !idempotencySettled) {
@@ -541,7 +640,7 @@ export class OpsHttpServer {
 				return exec.response ?? envelopeError(500, "INTERNAL_ERROR", requestId, "未生成 HTTP 响应");
 			}
 
-			const actor = this.authenticateSessionActor(req.headers);
+			const { actor, rateLimitHeaders } = await this.authenticateAndRateLimitSessionActor(req.headers);
 			const maxBytes = mount.maxBodyBytes ?? DEFAULT_MAX_JSON_BODY_BYTES;
 
 			if (route.kind === "collection") {
@@ -549,15 +648,18 @@ export class OpsHttpServer {
 					const rawBody = parseJsonBody(req.body, maxBytes);
 					const body = validateSchema(CreateSessionBodySchema, rawBody);
 					const session = await mount.service.createSession(actor.userId, body);
-					return envelopeSuccess(201, requestId, session, "session created");
+					return this.applyHeaders(envelopeSuccess(201, requestId, session, "session created"), rateLimitHeaders);
 				}
 				if (method === "GET") {
 					const limit = parseCursorLimitParam(parsedUrl.searchParams.get("limit"), 20, 100);
 					const cursor = parsedUrl.searchParams.get("cursor")?.trim() || undefined;
 					const list = await mount.service.listSessions(actor.userId, { limit, cursor });
-					return envelopeSuccess(200, requestId, list);
+					return this.applyHeaders(envelopeSuccess(200, requestId, list), rateLimitHeaders);
 				}
-				return envelopeError(405, "METHOD_NOT_ALLOWED", requestId, `不支持的方法：${method}`);
+				return this.applyHeaders(
+					envelopeError(405, "METHOD_NOT_ALLOWED", requestId, `不支持的方法：${method}`),
+					rateLimitHeaders,
+				);
 			}
 
 			const sessionId = validateSessionIdParam(route.sessionId);
@@ -565,16 +667,22 @@ export class OpsHttpServer {
 			if (route.kind === "item") {
 				if (method === "GET") {
 					const session = await mount.service.getSession(actor.userId, sessionId);
-					return envelopeSuccess(200, requestId, session);
+					return this.applyHeaders(envelopeSuccess(200, requestId, session), rateLimitHeaders);
 				}
 				if (method === "DELETE") {
 					const deleted = await mount.service.deleteSession(actor.userId, sessionId);
 					if (!deleted) {
 						throw new HttpApiError(404, "SESSION_NOT_FOUND", "会话不存在或无权访问");
 					}
-					return envelopeSuccess(200, requestId, { deleted: true, session_id: sessionId }, "session deleted");
+					return this.applyHeaders(
+						envelopeSuccess(200, requestId, { deleted: true, session_id: sessionId }, "session deleted"),
+						rateLimitHeaders,
+					);
 				}
-				return envelopeError(405, "METHOD_NOT_ALLOWED", requestId, `不支持的方法：${method}`);
+				return this.applyHeaders(
+					envelopeError(405, "METHOD_NOT_ALLOWED", requestId, `不支持的方法：${method}`),
+					rateLimitHeaders,
+				);
 			}
 
 			if (route.kind === "messages") {
@@ -582,9 +690,12 @@ export class OpsHttpServer {
 					const limit = parseCursorLimitParam(parsedUrl.searchParams.get("limit"), 50, 200);
 					const cursor = parsedUrl.searchParams.get("cursor")?.trim() || undefined;
 					const result = await mount.service.listMessages(actor.userId, sessionId, { limit, cursor });
-					return envelopeSuccess(200, requestId, result);
+					return this.applyHeaders(envelopeSuccess(200, requestId, result), rateLimitHeaders);
 				}
-				return envelopeError(405, "METHOD_NOT_ALLOWED", requestId, `不支持的方法：${method}`);
+				return this.applyHeaders(
+					envelopeError(405, "METHOD_NOT_ALLOWED", requestId, `不支持的方法：${method}`),
+					rateLimitHeaders,
+				);
 			}
 
 			return envelopeError(404, "SESSION_NOT_FOUND", requestId, "接口路径不存在");
@@ -596,8 +707,7 @@ export class OpsHttpServer {
 		}
 	}
 
-	async handleRequest(req: OpsHttpRequest): Promise<OpsHttpResponse> {
-		const parsedUrl = new URL(req.url || "/", "http://localhost");
+	private async dispatchRequest(req: OpsHttpRequest, parsedUrl: URL): Promise<OpsHttpResponse> {
 		const pathname = parsedUrl.pathname;
 		const requestId = resolveRequestId(req.headers);
 
@@ -691,9 +801,19 @@ export class OpsHttpServer {
 		return jsonResponse(404, { error: "not_found" });
 	}
 
+	async handleRequest(req: OpsHttpRequest): Promise<OpsHttpResponse> {
+		const startedAt = performance.now();
+		const parsedUrl = new URL(req.url || "/", "http://localhost");
+		const response = await this.dispatchRequest(req, parsedUrl);
+		this.observeHttpMetric(req.method, parsedUrl.pathname, response.status, startedAt);
+		return response;
+	}
+
 	private async handleNodeHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
+		const startedAt = performance.now();
 		const method = (req.method ?? "GET").toUpperCase();
 		const url = req.url ?? "/";
+		const parsedUrl = new URL(url, "http://localhost");
 		const requestId = resolveRequestId(req.headers);
 		const mount = this.options.sessionApi;
 		const maxBodyBytes = mount?.maxBodyBytes ?? DEFAULT_MAX_JSON_BODY_BYTES;
@@ -706,12 +826,12 @@ export class OpsHttpServer {
 				const errRes = toErrorResponse(error, requestId);
 				res.writeHead(errRes.status, errRes.headers);
 				res.end(errRes.body);
+				this.observeHttpMetric(method, parsedUrl.pathname, errRes.status, startedAt);
 				return;
 			}
 		}
 
 		if (mount && method === "POST") {
-			const parsedUrl = new URL(url, "http://localhost");
 			const route = matchSessionRoute(parsedUrl.pathname);
 			if (route?.kind === "messages") {
 				const abortController = new AbortController();
@@ -721,6 +841,7 @@ export class OpsHttpServer {
 				req.on("aborted", onClose);
 				res.on("close", onClose);
 				let streamBegun = false;
+				let statusCode = 200;
 				try {
 					const exec = await this.executePostMessages({
 						headers: req.headers,
@@ -731,6 +852,8 @@ export class OpsHttpServer {
 						streamWriter: {
 							begin: (extraHeaders = {}) => {
 								streamBegun = true;
+								this.activeSseConnections += 1;
+								this.options.metrics?.setGauge("lightclaw_sse_active_connections", this.activeSseConnections);
 								res.writeHead(200, {
 									"Content-Type": "text/event-stream; charset=utf-8",
 									"Cache-Control": "no-cache, no-transform",
@@ -749,6 +872,7 @@ export class OpsHttpServer {
 						},
 					});
 					if (!streamBegun && exec.response) {
+						statusCode = exec.response.status;
 						res.writeHead(exec.response.status, exec.response.headers);
 						res.end(exec.response.body);
 					} else if (!res.writableEnded) {
@@ -757,19 +881,28 @@ export class OpsHttpServer {
 				} finally {
 					req.off("aborted", onClose);
 					res.off("close", onClose);
+					if (streamBegun) {
+						this.activeSseConnections = Math.max(0, this.activeSseConnections - 1);
+						this.options.metrics?.setGauge("lightclaw_sse_active_connections", this.activeSseConnections);
+					}
+					this.observeHttpMetric(method, parsedUrl.pathname, statusCode, startedAt);
 				}
 				return;
 			}
 		}
 
-		const result = await this.handleRequest({
-			method,
-			url,
-			headers: req.headers,
-			body: rawBody,
-		});
+		const result = await this.dispatchRequest(
+			{
+				method,
+				url,
+				headers: req.headers,
+				body: rawBody,
+			},
+			parsedUrl,
+		);
 		res.writeHead(result.status, result.headers);
 		res.end(result.body);
+		this.observeHttpMetric(method, parsedUrl.pathname, result.status, startedAt);
 	}
 
 	async start(): Promise<{ host: string; port: number }> {

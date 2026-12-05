@@ -5,9 +5,10 @@ import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@mariozechner/pi-ai";
 import { afterEach, describe, expect, it } from "vitest";
 import { createAgentRunner } from "../src/agent.js";
-import { type LightClawConfig, loadConfigForDiagnostics } from "../src/config.js";
+import { type LightClawConfig, loadConfig, loadConfigForDiagnostics } from "../src/config.js";
+import { InMemoryUserRateLimiter } from "../src/http/rate-limit.js";
 import { MetricsRegistry } from "../src/ops/metrics.js";
-import { OpsHttpServer } from "../src/ops/server.js";
+import { normalizeHttpRoute, OpsHttpServer } from "../src/ops/server.js";
 import { createLightClawRuntime } from "../src/runtime.js";
 import { SqliteControlStore } from "../src/storage/sqlite-store.js";
 import type { ChatEvent, ChatHandler, ChatTransport } from "../src/transport.js";
@@ -271,5 +272,253 @@ try {
 		expect(runtime.metrics.renderPrometheus()).toContain('lightclaw_runs_total{stop_reason="stop"} 1');
 
 		await runtime.shutdown();
+	});
+
+	it("normalizeHttpRoute 归一化路由标签，并输出 HTTP/幂等/用户令牌桶限流(429) Prometheus 指标", async () => {
+		expect(normalizeHttpRoute("/api/v1/sessions")).toBe("/api/v1/sessions");
+		expect(normalizeHttpRoute("/api/v1/sessions/550e8400-e29b-41d4-a716-446655440000")).toBe("/api/v1/sessions/:id");
+		expect(normalizeHttpRoute("/api/v1/sessions/sess-1/messages")).toBe("/api/v1/sessions/:id/messages");
+		expect(normalizeHttpRoute("/not/a/real/path")).toBe("/unknown");
+
+		let nowMs = 10_000;
+		const limiter = new InMemoryUserRateLimiter({
+			capacity: 2,
+			refillPerSecond: 1,
+			now: () => nowMs,
+		});
+		expect(limiter.consume("alice")).toMatchObject({ allowed: true, limit: 2, remaining: 1 });
+		expect(limiter.consume("alice")).toMatchObject({ allowed: true, limit: 2, remaining: 0 });
+		expect(limiter.consume("alice")).toMatchObject({ allowed: false, limit: 2, remaining: 0, retryAfterSeconds: 1 });
+		expect(limiter.consume("bob")).toMatchObject({ allowed: true, limit: 2, remaining: 1 });
+		nowMs += 1_100;
+		expect(limiter.consume("alice")).toMatchObject({ allowed: true, limit: 2 });
+
+		const root = tempRoot();
+		const work = join(root, "work");
+		const control = join(root, "control");
+		const faux = registerFauxProvider({ api: "faux-metrics-rl", provider: "faux-metrics-rl" });
+		cleanups.push(() => faux.unregister());
+		faux.setResponses([() => fauxAssistantMessage("rate-limit ok", { stopReason: "stop" })]);
+
+		const rt = await createLightClawRuntime({
+			config: loadConfig({
+				LIGHTCLAW_TRANSPORT: "http",
+				LIGHTCLAW_CONTROL_DIR: control,
+				LIGHTCLAW_DB_DRIVER: "sqlite",
+				LIGHTCLAW_LLM_MODE: "mock",
+				LIGHTCLAW_HTTP_HOST: "127.0.0.1",
+				LIGHTCLAW_HTTP_PORT: "0",
+				LIGHTCLAW_HTTP_API_KEYS: "lc_rl_alice_12345:alice,lc_rl_bob_12345:bob",
+				LIGHTCLAW_OPS_AUTH_TOKEN: "ops-metrics-token",
+				LIGHTCLAW_RATE_LIMIT_ENABLED: "true",
+				LIGHTCLAW_RATE_LIMIT_CAPACITY: "3",
+				LIGHTCLAW_RATE_LIMIT_REFILL_PER_SEC: "0.1",
+			}),
+			workingDir: work,
+			sandbox: { type: "host" },
+			fauxProvider: faux,
+			modelOverride: faux.getModel(),
+			createTransport: () => ({
+				kind: "http",
+				connectionStatus: () => "connected",
+				start: async () => {},
+				stop: async () => {},
+				getUser: (id) => ({ id, userName: id, displayName: id }),
+				getChannel: (id) => ({ id, name: id }),
+				getAllUsers: () => [],
+				getAllChannels: () => [],
+				postMessage: async () => "m",
+				updateMessage: async () => {},
+				deleteMessage: async () => {},
+				postInThread: async () => "t",
+				uploadFile: async () => {},
+				logBotResponse: () => {},
+				enqueueEvent: () => false,
+			}),
+		});
+		cleanups.push(() => rt.shutdown());
+		const ops = rt.opsServer!;
+
+		// Alice 第 1/2/3 次请求允许：创建会话 -> 发消息(miss) -> 重放(replay)
+		const createRes = await ops.handleRequest({
+			method: "POST",
+			url: "/api/v1/sessions",
+			headers: { authorization: "Bearer lc_rl_alice_12345" },
+			body: JSON.stringify({ title: "metrics" }),
+		});
+		expect(createRes.status).toBe(201);
+		expect(createRes.headers["X-RateLimit-Limit"]).toBe("3");
+		const sessionId = (JSON.parse(createRes.body) as { data: { id: string } }).data.id;
+
+		const send1 = await ops.handleRequest({
+			method: "POST",
+			url: `/api/v1/sessions/${sessionId}/messages`,
+			headers: { authorization: "Bearer lc_rl_alice_12345", "idempotency-key": "idem-m-1" },
+			body: JSON.stringify({ content: "hello" }),
+		});
+		expect(send1.status).toBe(200);
+
+		const sendReplay = await ops.handleRequest({
+			method: "POST",
+			url: `/api/v1/sessions/${sessionId}/messages`,
+			headers: { authorization: "Bearer lc_rl_alice_12345", "idempotency-key": "idem-m-1" },
+			body: JSON.stringify({ content: "hello" }),
+		});
+		expect(sendReplay.status).toBe(200);
+
+		// Alice 第 4 次触发限流 429 + Retry-After；Bob 独立桶仍可放行
+		const limited = await ops.handleRequest({
+			method: "GET",
+			url: "/api/v1/sessions",
+			headers: { authorization: "Bearer lc_rl_alice_12345" },
+		});
+		expect(limited.status).toBe(429);
+		expect(JSON.parse(limited.body).code).toBe("RATE_LIMITED");
+		expect(Number(limited.headers["Retry-After"])).toBeGreaterThanOrEqual(1);
+
+		const bobList = await ops.handleRequest({
+			method: "GET",
+			url: "/api/v1/sessions",
+			headers: { authorization: "Bearer lc_rl_bob_12345" },
+		});
+		expect(bobList.status).toBe(200);
+
+		const metricsRes = await ops.handleRequest({
+			method: "GET",
+			url: "/metrics",
+			headers: { authorization: "Bearer ops-metrics-token" },
+		});
+		expect(metricsRes.status).toBe(200);
+		const prom = metricsRes.body;
+		expect(prom).not.toContain(sessionId);
+		expect(prom).toContain('lightclaw_http_requests_total{method="POST",route="/api/v1/sessions",status="201"} 1');
+		expect(prom).toContain(
+			'lightclaw_http_requests_total{method="POST",route="/api/v1/sessions/:id/messages",status="200"} 2',
+		);
+		expect(prom).toContain('lightclaw_http_requests_total{method="GET",route="/api/v1/sessions",status="429"} 1');
+		expect(prom).toContain(
+			'lightclaw_http_request_duration_seconds_count{method="POST",route="/api/v1/sessions/:id/messages",status="200"} 2',
+		);
+		expect(prom).toContain('lightclaw_rate_limit_hits_total{result="allowed"} 4');
+		expect(prom).toContain('lightclaw_rate_limit_hits_total{result="rejected"} 1');
+		expect(prom).toContain('lightclaw_idempotency_hits_total{outcome="miss"} 1');
+		expect(prom).toContain('lightclaw_idempotency_hits_total{outcome="replay"} 1');
+	});
+
+	it("真实 TCP SSE 流活跃连接数实时反映在 lightclaw_sse_active_connections 并在关闭后归零", () => {
+		const root = tempRoot();
+		const work = join(root, "work");
+		const control = join(root, "control");
+
+		const script = `
+import { fauxAssistantMessage, registerFauxProvider } from "@mariozechner/pi-ai";
+import { loadConfig } from "./src/config.ts";
+import { createLightClawRuntime } from "./src/runtime.ts";
+
+const faux = registerFauxProvider({ api: "faux-sse-gauge", provider: "faux-sse-gauge" });
+let releaseStream;
+const streamGate = new Promise((resolve) => { releaseStream = resolve; });
+faux.setResponses([
+  async () => {
+    await streamGate;
+    return fauxAssistantMessage("sse gauge done", { stopReason: "stop" });
+  },
+]);
+
+const rt = await createLightClawRuntime({
+  config: loadConfig({
+    LIGHTCLAW_TRANSPORT: "http",
+    LIGHTCLAW_CONTROL_DIR: ${JSON.stringify(control)},
+    LIGHTCLAW_DB_DRIVER: "sqlite",
+    LIGHTCLAW_LLM_MODE: "mock",
+    LIGHTCLAW_HTTP_HOST: "127.0.0.1",
+    LIGHTCLAW_HTTP_PORT: "0",
+    LIGHTCLAW_HTTP_API_KEYS: "lc_gauge_key_12345:alice",
+    LIGHTCLAW_OPS_AUTH_TOKEN: "ops-gauge-token",
+  }),
+  workingDir: ${JSON.stringify(work)},
+  sandbox: { type: "host" },
+  fauxProvider: faux,
+  modelOverride: faux.getModel(),
+  createTransport: () => ({
+    kind: "http",
+    connectionStatus: () => "connected",
+    start: async () => {},
+    stop: async () => {},
+    getUser: (id) => ({ id, userName: id, displayName: id }),
+    getChannel: (id) => ({ id, name: id }),
+    getAllUsers: () => [],
+    getAllChannels: () => [],
+    postMessage: async () => "m",
+    updateMessage: async () => {},
+    deleteMessage: async () => {},
+    postInThread: async () => "t",
+    uploadFile: async () => {},
+    logBotResponse: () => {},
+    enqueueEvent: () => false,
+  }),
+});
+await rt.start();
+const addr = rt.opsServer.address;
+const baseUrl = "http://" + addr.host + ":" + addr.port;
+try {
+  const created = await fetch(baseUrl + "/api/v1/sessions", {
+    method: "POST",
+    headers: { "Authorization": "Bearer lc_gauge_key_12345", "Content-Type": "application/json" },
+    body: JSON.stringify({ title: "sse-gauge" }),
+  });
+  const sessionId = (await created.json()).data.id;
+
+  const ssePromise = fetch(baseUrl + "/api/v1/sessions/" + sessionId + "/messages", {
+    method: "POST",
+    headers: { "Authorization": "Bearer lc_gauge_key_12345", "Content-Type": "application/json" },
+    body: JSON.stringify({ content: "hold sse open", stream: true }),
+  }).then(async (r) => ({ status: r.status, body: await r.text() }));
+
+  // 轮询直到连接正式打开并观察到 lightclaw_sse_active_connections 1
+  let duringValue = "";
+  for (let i = 0; i < 30; i++) {
+    const m = await fetch(baseUrl + "/metrics", { headers: { "Authorization": "Bearer ops-gauge-token" } });
+    const text = await m.text();
+    const match = text.match(/lightclaw_sse_active_connections (\\d+)/);
+    if (match && Number(match[1]) >= 1) {
+      duringValue = match[1];
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  releaseStream();
+  const sseRes = await ssePromise;
+
+  const afterMetrics = await (await fetch(baseUrl + "/metrics", { headers: { "Authorization": "Bearer ops-gauge-token" } })).text();
+  const afterMatch = afterMetrics.match(/lightclaw_sse_active_connections (\\d+)/);
+  const singleCountMatch = afterMetrics.match(/lightclaw_http_requests_total\\{method="POST",route="\\/api\\/v1\\/sessions\\/:id\\/messages",status="200"\\} (\\d+)/);
+  console.log("__SSE_GAUGE__:" + JSON.stringify({
+    sseStatus: sseRes.status,
+    duringValue: Number(duringValue),
+    afterValue: afterMatch ? Number(afterMatch[1]) : -1,
+    httpCountForPostMessages: singleCountMatch ? Number(singleCountMatch[1]) : -1,
+  }));
+} finally {
+  await rt.shutdown();
+  faux.unregister();
+}
+`;
+		const output = execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+			encoding: "utf8",
+			timeout: 15_000,
+			env: { ...process.env, NODE_OPTIONS: "", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" },
+		});
+		const line = output
+			.trim()
+			.split("\n")
+			.find((entry) => entry.startsWith("__SSE_GAUGE__:"));
+		expect(line).toBeTruthy();
+		expect(JSON.parse(line!.slice("__SSE_GAUGE__:".length))).toEqual({
+			sseStatus: 200,
+			duringValue: 1,
+			afterValue: 0,
+			httpCountForPostMessages: 1,
+		});
 	});
 });

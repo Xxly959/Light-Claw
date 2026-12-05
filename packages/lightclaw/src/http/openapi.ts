@@ -267,6 +267,10 @@ export function buildOpenApiDocument(options: OpenApiOptions = {}): Record<strin
 							description: "Idempotency-Key reused with a different request payload or session",
 							content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } },
 						},
+						"429": {
+							description: "User token-bucket rate limit exceeded (check Retry-After header)",
+							content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } },
+						},
 					},
 				},
 			},
