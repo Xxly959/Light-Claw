@@ -35,7 +35,7 @@ S0 是提交 `1962a1a57509953076fcdd727bba0dd4c8558b10` 的完整文件注入。
 从仓库根目录运行下方命令。本次复现使用 Node v22.23.0。
 
 ```sh
-rtk proxy node --disable-warning=ExperimentalWarning eval/harness/diagnose_offline.mjs
+node --disable-warning=ExperimentalWarning eval/harness/diagnose_offline.mjs
 ```
 
 脚本从 Git 提取基线函数，在 VM 中执行真实的读取、提示和编辑实现。文件、描述符和共享写交错均用合成内存替身。脚本只读取源码，退出码为 0 时代表断言全部通过。未启动 LightClaw、容器、平台或模型。若检出的仓库缺少 S1 快照，可把内容匹配该 blob 的 `agent.ts` 路径作为第一个参数传入。 [脚本](harness/diagnose_offline.mjs)

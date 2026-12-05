@@ -7,8 +7,8 @@
 从仓库根目录运行。Python 需要 3.11 或更新版本，Parquet 读取使用 PyArrow。
 
 ```sh
-rtk proxy uv run --no-project --python 3.12 --with pyarrow==26.0.1 -- python -B eval/harness/external.py
-rtk proxy uv run --offline --no-project --python 3.12 --with pyarrow==26.0.1 -- python -B eval/harness/external.py --local-only
+uv run --no-project --python 3.12 --with pyarrow==26.0.1 -- python -B eval/harness/external.py
+uv run --offline --no-project --python 3.12 --with pyarrow==26.0.1 -- python -B eval/harness/external.py --local-only
 ```
 
 首条命令只下载下表中的四个文件，校验固定版本的 SHA-256 后写入 `eval/external/cache/`。第二条命令校验缓存并重新抽样，适合验证数据与清单可复现。两条命令会重写 `eval/external/manifest.json`。任一必需数据准备失败时，命令退出码为 1，清单保留错误及其他数据集的结果。

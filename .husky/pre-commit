@@ -30,11 +30,15 @@ if [ $RUN_BROWSER_SMOKE -eq 1 ]; then
   fi
 fi
 
-# Restage files that were previously staged and may have been modified by formatting
-for file in $STAGED_FILES; do
-  if [ -f "$file" ]; then
-    git add "$file"
-  fi
-done
+# Restage non-deleted staged files that may have been modified by formatting
+# (skip staged deletions such as `git rm --cached` so files kept on disk are not re-added)
+RESTAGE_FILES=$(git diff --cached --name-only --diff-filter=d)
+if [ -n "$RESTAGE_FILES" ]; then
+  printf '%s\n' "$RESTAGE_FILES" | while IFS= read -r file; do
+    if [ -n "$file" ] && [ -f "$file" ]; then
+      git add -- "$file" || exit 1
+    fi
+  done || exit 1
+fi
 
 echo "✅ All pre-commit checks passed!"

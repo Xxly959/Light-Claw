@@ -82,3 +82,9 @@ collect.sh
 /eval/.runtime/
 /eval/results/*.private.jsonl
 /eval/**/__pycache__/
+
+# Personal documents
+/*.docx
+
+# Local source snapshots and archived experiment copies
+/docs/experiments/

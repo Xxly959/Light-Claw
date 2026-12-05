@@ -1,95 +1,115 @@
 # LightClaw 源码学习路线
 
-从一条普通私聊消息开始，不需要先读整个monorepo。入口：仓库README → project-scope.zh-CN.md → deployment.zh-CN.md。先保留正在使用的.env和控制目录；学习实验另用虚构文件与临时目录。六项功能的实现、验证与限制先对照[核心能力核对说明](core-capabilities-verified.zh-CN.md)。
+[返回仓库首页](../../../README.md) · [中文使用指南](../README.zh-CN.md) · [架构设计](architecture.zh-CN.md) · [目标与验收](goals.zh-CN.md) · [核心能力验证说明](core-capabilities-verified.zh-CN.md)
+
+从一条普通私聊消息开始顺藤摸瓜，不需要第一天读完整个 monorepo。推荐阅读入口：[仓库 README](../../../README.md) -> [项目范围](project-scope.zh-CN.md) -> [架构说明](architecture.zh-CN.md) -> [部署说明](deployment.zh-CN.md)。学习与实验请使用独立的临时目录，不要覆盖正在使用的 `.env` 和控制目录。
 
 ## 先建立三层边界
 
-- packages/lightclaw：本项目的平台接入、编排、目标、队列、权限策略、恢复、提示词卡片与运维。
-- packages/agent与packages/ai：pi提供Agent循环、模型接口与流式事件；不是LightClaw从零实现。
-- packages/coding-agent：pi提供会话、上下文压缩、资源加载和认证等基础设施；先理解调用点，再追实现。
+- `packages/lightclaw` + `eval`：本项目的核心研发范围，涵盖飞书 Card 2.0 / Slack 接入、运行时编排与 5 个解耦模块、长周期 `GoalStore` 与确定性验收、双预算分层记忆闭环（`memory_search` / `memory_lint` / `withMemoryAbstentionGuard`）与 3,480 项评测、权限策略与 128-bit 审批票据、Docker 沙箱与 `48 KiB` 分块原子写入、主备模型路由与缓存感知 FinOps。
+- `packages/agent` 与 `packages/ai`：上游 `pi-mono` 提供的单轮 Agent ReAct 循环、统一模型流式接口与事件结构。
+- `packages/coding-agent`：上游 `pi-mono` 提供的 `SessionManager`（`context.jsonl`）、上下文压缩（Compaction）与技能加载基础设施。
 
-学习目标是解释状态和数据怎样变化，而不是记住所有类名。历史实验和退役框架不属于当前学习主线。
+学习的核心目标是解释**状态与数据每一步如何变换、哪些不变量由确定性代码保障**，而不是死记所有类名。
 
-## 第一遍：追踪一条消息
+---
+
+## 第一遍：追踪一条消息与 5 个解耦模块
 
 ```mermaid
 flowchart LR
-    A[main.ts 创建实例] --> B[feishu.ts 标准化消息]
-    B --> C[queued-events.ts 持久接纳]
-    C --> D[runtime.ts 分流与编排]
-    D --> E[agent.ts 创建会话并执行]
-    E --> F[pi Agent Loop / 模型 / 工具]
-    F --> G[ChatContext回复与审计]
+    A["main.ts 启动与锁校验"] --> B["feishu.ts / slack.ts 标准化消息"]
+    B --> C["queued-events.ts 持久接纳与频道队列"]
+    C --> D["runtime.ts 编排 + chat-context.ts + prompt-workflow.ts"]
+    D --> E["agent.ts + memory-loader.ts + prompt-builder.ts + run-presenter.ts"]
+    E --> F["ModelRouter + withMemoryAbstentionGuard + 工具循环"]
+    F --> G["feishu-cards.ts 800ms 节流 Card 2.0 回复与双层审计"]
     G --> B
 ```
 
-按顺序打开：
+按顺序打开阅读：
 
-1. src/main.ts：读parseArgs、配置加载、HTTP初始化、沙箱检查、createLightClawRuntime、信号退出。解释为何直接入口不读.env，启动器脚本却会读。
-2. src/transport.ts：先看ChatEvent、ChatTransport、ChatHandler、ChatContext。画出平台message ID如何进入统一ts，user/origin为什么不能靠模型文本伪造。
-3. src/feishu.ts：读FeishuBot.start、消息接收/卡片回调、prepareEvent；不必先背SDK细节。对照src/slack.ts看两平台差异止于何处。
-4. src/queued-events.ts与channel-queue.ts：看接纳、启动、完成、过期与队列满，区分“回调已收到”和“任务已完成”。
-5. src/runtime.ts：从createLightClawRuntime的handler.handleEvent读起，区分管理命令、提示词表单、普通任务和内部目标续跑。找到createChatContext，追respond怎样发送与记录。
-6. src/agent.ts：依次读resolveModel、createAgentRunner、buildSystemPrompt、返回对象里的run。追session.prompt与流事件，区分模型结果、工具结果和最终平台回复。
+1. `src/main.ts`：读 `parseArgs`、配置加载、`validateSandbox` 沙箱契约检查、`acquireControlLock` 单实例锁、`createLightClawRuntime` 与信号退出。理解为何 `main.ts` 直接入口只读进程环境，而 `scripts/start-lightclaw.sh` 会加载 `.env`。
+2. `src/transport.ts`：先看 `ChatEvent`、`ChatActor`、`ChatTransport`、`ChatHandler`、`ChatContext`。弄清为何 `user` 与 `origin` 由宿主内存传递，不能靠模型文本伪造。
+3. `src/feishu.ts` 与 `src/feishu-cards.ts`：读 `FeishuBot.start`、消息接收、Card JSON 2.0 纯函数构建（`buildRunCardV2`）及 `card.action.trigger` 回调（`run_stop`、`approval_decide`、`goal_control`），对照 `src/slack.ts` 看平台差异止于何处。
+4. `src/queued-events.ts` 与 `src/channel-queue.ts`：看持久接纳、同频道 FIFO 串行、跨频道并发、排队超时与容量上限（`maxPending = 5`，不含正在运行的 1 项），理解为何 `stop` 必须绕过排队直接生效。
+5. `src/runtime.ts`、`src/chat-context.ts` 与 `src/prompt-workflow.ts`：从 `handleEvent` 读起，区分管理命令、`/prompt` 表单、普通任务与内部目标续跑；在 `chat-context.ts` 中看 `800 ms` 节流合并的 `patchRunCard` 与串行 Promise 链如何消除飞书纯文本 20 次编辑上限。
+6. `src/agent.ts` 及解耦模块 `src/memory-loader.ts`、`src/prompt-builder.ts`、`src/run-presenter.ts`：依次读 `createAgentRunner`、系统提示词组装、记忆索引读取、流事件订阅与运行收尾。
 
-完成练习：不改源码，用自己的话写出“消息 → 队列 → 模型 → 工具 → 回复”每一步的输入、输出和负责文件。
+---
 
-## 第二遍：模型为什么能调用工具
+## 第二遍：工具执行、权限票据与 Docker 容器沙箱
 
-读src/tools/index.ts，再选read.ts和bash.ts，最后看write/edit/attach。找到schema、execute与Executor。追sandbox.ts的host/Docker分支。模型只提议工具参数；真正读写和运行命令的是宿主代码/执行器。
+1. 打开 `src/tools/index.ts`，依次阅读 `read.ts`、`bash.ts`、`write.ts`、`edit.ts`、`attach.ts` 与 `src/tools/atomic-write.ts`。
+   - 理解为何 `write` / `edit` 通过 `writeExecutorFileAtomic` 按 UTF-8 码点边界切分 `48 KiB` 分块写入临时文件再 `mv -f` 原子替换（既规避 Linux `128 KiB` `E2BIG` 报错，又不占用 `docker-supervisor.py` 的心跳 `stdin`）。
+2. 阅读 `src/policy/capabilities.ts`、`danger.ts`、`decide.ts`、`approvals.ts` 与 `src/authorization.ts`。
+   - 追踪固定裁决链：能力表校验 -> 危险规则与信任定级 -> `signatureFor(channelId, toolName, argsDigest)` 128-bit 一次性审批票据生成与消费。
+3. 阅读 `src/sandbox.ts`、`src/docker-supervisor.py` 与 `src/attachment-reader.py`。
+   - 看懂容器非 root、`--network none`、`--cap-drop ALL` 校验、`<channelDir>/scratch/.tool-logs/` 截断归档路径映射、subreaper 进程树清理，以及宿主从 `/` 逐级 `dir_fd` + `O_NOFOLLOW` 附件读取。
 
-再看policy/decide.ts、capabilities.ts、approvals.ts与authorization.ts。分清：任务授权、工具能力、危险操作票据、平台创建者。host模式使用OS用户权限，不等于Docker隔离。
+---
 
-练习：描述一次被拒绝的工具调用与一次需要/approve的调用。不要为了学习而对真实目录执行危险命令。
+## 第三遍：上下文、双预算分层记忆闭环与 `/prompt` 门禁
 
-## 第三遍：上下文、记忆与提示词预览
+对比四类存储的边界：
 
-读context.ts的syncLogToSessionManager，store.ts的频道记录，再回到agent.ts每轮buildSystemPrompt与SessionManager。比较：
+| 存储位置 | 职责说明 |
+| :--- | :--- |
+| `<channelDir>/log.jsonl` | 原始聊天历史流水，不直接等同于单次模型请求上下文 |
+| `<channelDir>/context.jsonl` | 当前会话结构化消息，超长时由 `SessionManager` 执行 Compaction 压缩 |
+| `MEMORY.md` 与 `memory/*.md` | 跨会话分层长期记忆（`4 KiB / 1,800 字符` 常驻索引 + 按需读取主题笔记） |
+| 工作区外 `<controlDir>/` | `GoalStore`、`DurableInbox`、`ApprovalStore` 与 `.audit/` 确定性状态，模型不可写 |
 
-| 文件/数据 | 职责 |
-| --- | --- |
-| log.jsonl | 可检索聊天历史，不是直接等同于本次模型请求 |
-| context.jsonl | 当前会话结构化消息，可被压缩 |
-| MEMORY.md | 跨会话长期偏好/事实 |
-| control中的goal/inbox/approval | 确定性状态，不依赖模型记住 |
+1. **分层记忆闭环**：阅读 `src/memory-loader.ts`（超 `4 KiB` 时扫描前 `64 KiB` 优先提升 `[rule]` / `[priority: high]` / `[supersedes: ...]`）、`src/memory/search.ts`（实质内容行优先于标题/目录链接 + 同层按文件轮转）、`src/memory/layout-lint.ts`（双预算、越界/悬空链接、孤立笔记与 `supersedes` 链静态检查）以及 `src/memory/abstention-guard.ts`（`withMemoryAbstentionGuard`：未读检索线索下拦截提前拒答草稿、通过 `structuredClone(draft.usage)` 无损保留计费并合成最多 3 个 `read` 调用）。可结合 [`eval/report.md`](../../../eval/report.md) 对照 3,480 项正式评测结论。
+2. **执行前 `/prompt` 门禁**：阅读 `src/prompt-rewrite.ts`、`src/prompt-input.ts` 与 `src/prompt-workflow.ts`，理解 `offered -> running -> preview -> running -> consumed` 状态机、`validateProtectedLiterals` 字面量硬校验、独立无工具 `REVIEW_SYSTEM` 复核以及与主会话 `context.jsonl` 的上下文隔离。
 
-随后读prompt-rewrite.ts、prompt-input.ts的createPromptRewriter与PromptDraftStore、runtime.ts的表单分支、feishu.ts预览。明确生成器元指令、主Agent系统指令、最终用户消息是三个不同层次。原文/修改说明可落盘但不自动进入主Agent上下文，隔离不等于删除记录。
+---
 
-练习：解释offered → running → preview → running → consumed，以及什么时候会failed；说清为何确认前不会启动Agent、为何用户编辑不再二次改写。
+## 第四遍：长期目标、确定性验收与 FinOps 成本治理
 
-## 第四遍：长期目标怎样跨多轮推进
+1. 阅读 `src/goals/types.ts`、`control.ts`、`store.ts`、`commands.ts` 与 `verifier.ts`（及 `acceptance.ts` / `artifact.ts`）。
+   - 画出 `active / paused / awaiting_confirmation / completed / cancelled` 状态迁移图；理解 `passed / failed / inconclusive` 三态验收、Docker 命令执行前后 `assertGoalSnapshots` 二次快照校验，以及自然语言目标的 `attemptId` 创建者确认绑定。
+2. 阅读 `src/model-router.ts` 与 `src/pricing.ts`。
+   - 理解为何 `ModelRouter` 只在首字节输出前切换备用模型；看懂 `parseModelPricingJson`、`computeEffectiveBudgetTokens`（`LIGHTCLAW_CACHE_READ_TOKEN_WEIGHT`）以及单次运行 `maxRunCost` 与跨周期 `GoalState.usage`（`maxGoalCost`）双层熔断。
 
-读goals/types.ts、store.ts、commands.ts，再读verifier.ts/acceptance.ts/artifact.ts。回runtime.ts看目标续跑条件、失败/停滞暂停、awaiting_confirmation。
+---
 
-区分单次Agent run和跨run的目标状态机。自然语言目标申请完成后等待创建者；自动规则读真实产物/运行预定命令。验收是当前任务的完成条件，不是对Agent做学术评测。
+## 第五遍：崩溃恢复、不确定结果隔离与状态备份
 
-练习：画出active/paused/awaiting_confirmation/completed/cancelled的迁移，标明每个迁移由谁触发。
+1. 阅读 `src/durable-inbox.ts`、`durable-state.ts`、`operations.ts`、`recovery-control.ts` 与 `health.ts`。
+   - 比较 `queued`、`running`、`completed` 与 `unknown`：理解为何进程崩溃或超时中断的 `running` 任务在重启后必须转入 `unknown` 并暂停自动重放，等待 `/recover` 人工核对。
+2. 阅读 `scripts/state-backup.py` 与 `test/backup-restore.test.ts`，理解停机锁校验、工作区与控制目录双根备份、SHA-256 清单核验与不覆盖恢复原则。
 
-## 第五遍：崩溃、取消和不确定结果
+---
 
-读durable-inbox.ts、durable-state.ts、operations.ts、recovery-control.ts、health.ts。先理解为什么不能“重启就再执行一次”，再看实例锁和Docker supervisor的细节。
+## 第六遍：用离线工程回归验证理解
 
-练习：比较queued、running、unknown/completed；解释请求已发出但回复超时为何不能直接认定未执行。对照recovery.zh-CN.md，不自行删除账本。
+遵循 `AGENTS.md`：静态检查在仓库根目录执行 `npm run check`；运行定向测试时从 `packages/lightclaw` 目录执行（macOS 下设置 `TMPDIR=/private/tmp`），不要运行 `npm test`、`npm run build` 或 `npm run dev`：
 
-再读scripts/state-backup.py的backup/verify/restore与test/backup-restore.test.ts。区分消息消费恢复和文件备份恢复；理解停机锁、双根目录、哈希清单、不覆盖目标，以及凭证过滤仅按文件名/扩展名。当前没有自动定时备份。
+```bash
+cd packages/lightclaw
+TMPDIR=/private/tmp npx tsx ../../node_modules/vitest/dist/cli.js --run \
+  test/memory-closed-loop.test.ts \
+  test/session-memory.test.ts \
+  test/feishu-cards.test.ts \
+  test/output-tools.test.ts \
+  test/pricing-governance.test.ts \
+  test/policy-core.test.ts \
+  test/channel-isolation.test.ts \
+  test/goals.test.ts \
+  test/goal-verification.test.ts \
+  test/inbox-lifecycle.test.ts \
+  test/recovery-control.test.ts \
+  test/prompt-redesign.test.ts \
+  test/agent-runner.test.ts
+```
 
-## 第六遍：用工程测试理解设计
+## 学完后的自检清单
 
-优先阅读这些保留下来的回归文件，不需要运行效果评测：
-
-- test/session-memory.test.ts：两级文件记忆刷新、Runner重建恢复与频道私有边界。
-- test/platform-contract.test.ts：适配器与编排边界。
-- test/agent-runner.test.ts：真实调用链中的faux模型与工具。
-- test/prompt-redesign.test.ts、prompt-card.test.ts：候选约束与确认状态。
-- test/runtime-goal-loop.test.ts、goal-terminal-delivery.test.ts：跨轮目标与最终通知。
-- test/recovery-control.test.ts、inbox-lifecycle.test.ts：未知结果与人工恢复。
-- test/backup-restore.test.ts：实际Python双根备份恢复、锁与损坏校验。
-- test/product-scope.test.ts：产品不再依赖被删除的评测模块。
-
-遵循AGENTS.md：静态检查用npm run check；需要运行时只选明确授权的测试文件，从packages/lightclaw执行。不要直接跑npm test/build/dev；部分历史发布测试会触发构建，阅读不等于获准执行。
-
-## 学完后的自检
-
-能回答：模型与harness分别做什么？一个session与一次run有何区别？记忆和目标状态为什么分开？谁决定真正完成？谁执行Shell？失败后能否重放？提示词优化在哪里隔离？上游pi与本项目各负责哪层？
-
-能沿源码证明这些答案，再考虑做一个小改动。当前功能范围已冻结，不必通过继续堆功能才开始学习。
+合上代码，确认自己能结合具体文件与函数名回答：
+1. 概率模型与确定性运行时（Harness）各自负责什么？上游 `pi-mono` 与 `packages/lightclaw` 的边界在哪里？
+2. `log.jsonl`、`context.jsonl`、`MEMORY.md` 与工作区外 `control/` 为什么要分开存储？
+3. 为什么朴素按需读取（S1）省了 92% 记忆前缀 Token 却比全量注入（S0）更贵？S2 和 `withMemoryAbstentionGuard` 分别解决了什么问题？
+4. 谁决定长期目标真正完成？为什么验收结果要分 `passed / failed / inconclusive` 三态？
+5. 一次性审批票据如何防止参数掉包？`writeExecutorFileAtomic` 为什么要按 `48 KiB` 分块而不是走 `stdin`？
+6. 任务执行中途崩溃重启后，为什么进入 `unknown` 而不是立即自动重跑一遍？
