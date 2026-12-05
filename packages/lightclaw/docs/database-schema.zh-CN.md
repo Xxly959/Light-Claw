@@ -41,6 +41,7 @@ erDiagram
         VARCHAR model_provider
         VARCHAR model_id
         INT message_count
+        BIGINT last_fencing_token "Monotonic Redis lock fencing token"
         BIGINT total_input_tokens
         BIGINT total_output_tokens
         DECIMAL total_cost_usd
@@ -93,7 +94,10 @@ erDiagram
    - `uk_idempotency_user_key (user_id, idempotency_key)` 保证同一用户下同一个 `Idempotency-Key` 全局唯一且不同用户间互不干扰；
    - `idx_idempotency_expires (expires_at)` 用于 TTL 过期记录批量清理，避免幂等表无限膨胀；
    - `idx_idempotency_status_lease (status, lease_expires_at)` 用于崩溃启动核对及超时 `in_progress` 租约回收。
-5. **控制面辅助表（SQLite WAL）**：
+5. **会话 Fencing Token 字段（[003_session_fencing_token.sql](../migrations/mysql/003_session_fencing_token.sql)）**：
+   - `sessions.last_fencing_token`（SQLite schema v4 同步添加）记录最近一次成功推进写库的 Redis 分布式锁单调递增令牌；
+   - `appendMessage` 在 `SELECT ... FROM sessions WHERE id = ? AND user_id = ? FOR UPDATE`（或 SQLite `BEGIN IMMEDIATE`）事务内校验 `input.fencingToken < last_fencing_token` 时直接回滚并抛出 `StaleFencingTokenError`（HTTP `409 CONFLICT`），否则原子推进 `GREATEST(last_fencing_token, ?)`，从物理事务层面拦截锁过期后的旧持锁者迟到写入。
+6. **控制面辅助表（SQLite WAL）**：
    - 本地制御面另保存 `tool_audit_events`、`run_events`、`inbox_ledger`、`channel_leases`、`archive_files`、`archive_chunks` / `archive_chunks_fts`（详见 [backend-architecture.zh-CN.md](./backend-architecture.zh-CN.md)）。
 
 ---
@@ -113,7 +117,7 @@ erDiagram
   - `GET /api/v1/sessions` 与 `GET /api/v1/sessions/:id/messages` 均使用普通 `SELECT`（一致非锁定快照读），通过 InnoDB Undo Log 多版本链读取最近一致快照，不会被正在推理/落库中的写事务 `FOR UPDATE` 阻塞。
 - **连接池与迁移治理**：
   - 使用 `mysql2/promise` 的 `createPool`（`waitForConnections: true`、`connectionLimit`、`queueLimit`、`enableKeepAlive: true`、`timezone: "Z"`、`decimalNumbers: true`），避免每次请求建连开销，并在 `/readyz` 执行 `SELECT 1` 探活。
-  - [001_sessions_messages.sql](../migrations/mysql/001_sessions_messages.sql) 由 `schema_migrations` 记录版本号与文件 `SHA-256` 校验和，事务化幂等执行并在历史迁移被篡改时 Fail-Closed 拒绝启动。
+  - [001_sessions_messages.sql](../migrations/mysql/001_sessions_messages.sql) 至 `003_session_fencing_token.sql` 由 `schema_migrations` 记录版本号与文件 `SHA-256` 校验和，`init()` 在单连接上通过 `SELECT GET_LOCK('lightclaw_schema_migrations', 30)` 串行执行迁移，防止多实例同时冷启动空库发生 DDL 竞争，并在历史迁移被篡改时 Fail-Closed 拒绝启动。
 
 ---
 
@@ -189,7 +193,7 @@ TMPDIR=/private/tmp npx tsx packages/lightclaw/scripts/verify-db-explain.mjs --d
 
 当客户端向同一 `session_id` 并发发起多个 `POST /api/v1/sessions/:id/messages` 请求时，系统通过三道机制保证不乱序、不重号：
 
-1. **会话级串行队列（`HttpSessionService.serializeSession`）**：同一 `session_id` 的请求进入 Promise 链按到达顺序逐个执行，前一次推理完成并落库助手消息后，下一次推理才启动，`context.jsonl` 不会出现并发覆盖或 `user -> user` 交错。
+1. **会话级执行锁（`InMemorySessionLock` / `RedisSessionLock`）**：单实例通过内存 FIFO 队列、多实例通过 Redis Lua 分布式锁（带心跳续租与 `fencing_token`）保证同一 `session_id` 按序执行，前一次推理完成并落库助手消息后下一次推理才启动，`context.jsonl` 不会出现并发覆盖或 `user -> user` 交错。
 2. **数据库单行排他锁 + 递增序号**：每次写 `messages` 均在 MySQL `REPEATABLE READ`（`SELECT ... FOR UPDATE`）或 SQLite `BEGIN IMMEDIATE` 事务中锁定 `sessions` 行并计算 `seq = message_count + 1`。
 3. **物理唯一约束兜底**：`uk_messages_session_seq (session_id, seq)` 确保任何异常并发场景下都不会写出重复 `seq`。
 
@@ -204,7 +208,7 @@ TMPDIR=/private/tmp npx tsx packages/lightclaw/scripts/verify-db-explain.mjs --d
    - 在 SQL 事务中追加一条 `role='assistant'`、`stop_reason='interrupted'`、`cost_usd=0` 的补偿记录（`seq = message_count + 1`）并更新 `sessions.message_count`；
    - 若对应 `http-<session_id>/context.jsonl` 存在且末尾消息为 `user`（说明崩溃前 `SessionManager` 已把该条用户输入落盘），通过 `SessionManager.appendMessage` 补一条对应文本的中断助手记录（`stopReason='aborted'`）；若崩溃发生在写 `context.jsonl` 之前则保持原样，不插入孤儿助手消息；
    - 补偿过程满足**幂等性**，正常已完成会话与已核对会话再次重启不会重复追加。
-3. **演进提示**：当前单机单实例下直接依赖 `instance.lock` 在启动期核对即可确认“无活跃在途推理”；多实例水平扩展后，将通过 Redis 分布式锁租约过期/异步任务状态来识别僵死任务。
+3. **演进与多实例核对机制**：单实例模式依赖 `instance.lock` 直接执行全量核对；启用 Redis 分布式锁（`LIGHTCLAW_SESSION_LOCK_MODE=redis`）时，`reconcileInterruptedSessions()` 先列出悬空候选会话，再对每个 `session_id` 执行非阻塞 `tryAcquire`（跳过仍被其他存活实例持锁推理的会话），仅核对无锁会话并按 `fencingToken` 提交，避免新扩容实例误杀其他节点在途对话。
 
 实测结论（[http-session-api.test.ts](../test/http-session-api.test.ts)）：拉起真实子进程并注入 `SIGKILL` 中断推理后，重启新实例自动补写 `seq=2 (stop_reason="interrupted")` 并对齐 `context.jsonl`，二次重启不重复写入，后续新消息 `seq=3, 4` 正常续接。
 

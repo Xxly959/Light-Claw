@@ -41,21 +41,47 @@
 ## 4. 环境变量一览
 
 - `LIGHTCLAW_SQLITE_ENABLED`（默认 `true`）
-- `LIGHTCLAW_MAX_CONCURRENT_RUNS`（默认 `4`，范围 `1..64`）
-- `LIGHTCLAW_MAX_WAITING_RUNS`（默认 `64`，范围 `1..512`）
+- `LIGHTCLAW_MAX_CONCURRENT_RUNS`（默认 `4`，范围 `1..512`）
+- `LIGHTCLAW_MAX_WAITING_RUNS`（默认 `64`，范围 `1..2048`）
 - `LIGHTCLAW_SCHEDULER_WAIT_MS`（默认 `60000`，范围 `1000..600000`）
-- `LIGHTCLAW_PROVIDER_MAX_CONCURRENCY`（默认 `8`，范围 `1..64`）
+- `LIGHTCLAW_PROVIDER_MAX_CONCURRENCY`（默认 `8`，范围 `1..512`）
 - `LIGHTCLAW_PROVIDER_RPM`（可选，单供应商每分钟请求上限 `1..10000`）
 - `LIGHTCLAW_OPS_HOST`（默认 `127.0.0.1`）
 - `LIGHTCLAW_OPS_PORT`（可选，`0..65535`，设置后开启 Ops HTTP）
 - `LIGHTCLAW_OPS_AUTH_TOKEN`（监听非回环地址时必填）
+- `LIGHTCLAW_INSTANCE_ID`（实例标识，透出 `X-LightClaw-Instance` 与锁持有者前缀）
+- `LIGHTCLAW_REDIS_URL`（多实例 Redis 连接串，例如 `redis://redis:6379/0`）
+- `LIGHTCLAW_SESSION_LOCK_MODE`（`memory | redis`；配置 `LIGHTCLAW_REDIS_URL` 时默认 `redis`）
+- `LIGHTCLAW_SESSION_LOCK_TTL_MS`（分布式锁 TTL，默认 `30000`，范围 `1000..600000`）
+- `LIGHTCLAW_SESSION_LOCK_WAIT_MS`（等锁有界超时，默认 `10000`，超时返回 `409`）
+- `LIGHTCLAW_RATE_LIMIT_BACKEND`（`memory | redis`；配置 `LIGHTCLAW_REDIS_URL` 时默认 `redis`）
+- `LIGHTCLAW_DISABLE_RUNNER_CACHE`（默认 `false`；设为 `true` 时每次请求后强制释放 `AgentRunner`）
 
 ---
 
-## 5. 离线基准复现与多实例演进路径
+## 5. 多实例水平扩展架构、一致性保障与实测边界
+
+通过 [docker-compose.multi.yml](../../../docker-compose.multi.yml) 与 [deploy/nginx.conf](../../../deploy/nginx.conf) 部署 `nginx + 2x app + mysql:8.4 + redis:7-alpine` 时，多实例协同设计及工程边界如下：
+
+1. **分布式会话锁与 Fencing Token（[src/redis/session-lock.ts](../src/redis/session-lock.ts)）**：
+   - 三个原子 Lua 脚本：`SET lockKey owner PX ttlMs NX` + 单调递增 `fenceKey`（接受数据库 `sessions.last_fencing_token` 作为 `minFence` 下界，即使 Redis 丢失键也不回退）；心跳续租（`ttlMs / 3`）校验 `GET == owner` 后 `PEXPIRE`；释放锁校验 `GET == owner` 后 `DEL`。
+   - **有界等锁与故障策略**：等待超过 `LIGHTCLAW_SESSION_LOCK_WAIT_MS` 返回 `409 CONFLICT`；Redis 不可用或命令异常按 **Fail-Closed** 返回 `503 UPSTREAM_UNAVAILABLE`，并在 `/readyz` 汇报 `redis.ok = false`。
+2. **跨实例 Runner 缓存失效与 `context.jsonl` 一致性边界**：
+   - 每个实例在持锁后对比本地 `lastSessionFencingTokens` 与 `sessions.last_fencing_token` / 新租约 token；若已被其他实例推进，立即驱逐本地 `ChannelState` 与 `AgentRunner` 并从共享目录重新加载 `context.jsonl`；同时提供 `LIGHTCLAW_DISABLE_RUNNER_CACHE=true` 供无状态调试。
+   - **`context.jsonl` 与数据库隔离差距**：关系型库写入受 `sessions.last_fencing_token` 事务强校验保护（过期 token 直接回滚并抛 `StaleFencingTokenError`）；但 `<workDir>/http-<session_id>/context.jsonl` 属于普通追加写文件，不受 MySQL 事务回滚保护。为此系统在 `runner.run()` 前及落库前再次调用 `lease.assertValid()`，且一旦心跳续租返回 `0` 或失败立即触发 `abortController.abort()` 中止推理；尽管如此，在网络抖动或进程被操作系统长期挂起（STW > `ttlMs`）的极端窗口下，`context.jsonl` 仍存在极短的毫秒级并发追加残留窗口，不可声称文件系统写操作已达到数据库级强原子一致性。
+3. **实例独立控制目录（`controlDir`）**：
+   - `app-1` 与 `app-2` 各自挂载独立的 Docker 卷（`lightclaw_control_1` 与 `lightclaw_control_2`），因此 `instance.lock`、控制面 `lightclaw-state.sqlite`、`.audit/` 与 `health.json` 完全隔离、互不抢锁。
+4. **全局共享令牌桶限流（[src/redis/rate-limiter.ts](../src/redis/rate-limiter.ts)）**：
+   - 使用 Redis 服务端 `TIME` 的 Lua 令牌桶脚本实现用户级跨实例统一配额，避免 `N` 个实例导致实际限流阈值放大为 `N × capacity`；Redis 故障时同样 Fail-Closed 返回 `503`。
+5. **当前单机卷与每实例限额边界**：
+   - 共享工作区 `<workDir>`（保存各会话 `context.jsonl`）依赖单宿主机 Docker Named Volume，**不支持跨物理机/跨可用区无共享存储部署**（若后续要多机无共享部署，需将 `context.jsonl` 上收至对象存储/MySQL blob 或切换异步 Run Worker 模型）。
+   - `GlobalRunScheduler`（`LIGHTCLAW_MAX_CONCURRENT_RUNS`）与 `ProviderGovernor` 熔断限流器仍按进程内生效，因此集群总模型并发上限为 `N × limit`。
+
+---
+
+## 6. 离线基准复现
 
 - 运行本地基准（零网络/零付费凭证）：
   ```bash
   TMPDIR=/private/tmp npx tsx packages/lightclaw/scripts/bench-backend.mjs
   ```
-- **向多实例集群演进**：当前运行态仍为单机单实例模式；如需多机水平扩展，只需保持 Gateway（飞书/Slack 长连接）与 Worker Pool 分离，并将控制层仓储接口从 SQLite WAL 替换为 PostgreSQL（任务领取采用 `SELECT ... FOR UPDATE SKIP LOCKED`、并发排他复用 `channel_leases` + `fencing_token`、审计与状态同库事务提交）。

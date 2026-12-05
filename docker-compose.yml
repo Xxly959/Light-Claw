@@ -22,6 +22,19 @@ services:
       retries: 20
       start_period: 10s
 
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      # 仅绑定本地回环地址，供本地调试或外部工具探测使用。
+      - "127.0.0.1:${REDIS_HOST_PORT:-16379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 3s
+
   app:
     build:
       context: .
@@ -30,8 +43,11 @@ services:
     depends_on:
       mysql:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     environment:
       LIGHTCLAW_TRANSPORT: http
+      LIGHTCLAW_INSTANCE_ID: ${LIGHTCLAW_INSTANCE_ID:-app-single}
       LIGHTCLAW_HTTP_HOST: 0.0.0.0
       LIGHTCLAW_HTTP_PORT: "8080"
       LIGHTCLAW_CONTROL_DIR: /var/lib/lightclaw/control
@@ -42,6 +58,12 @@ services:
       LIGHTCLAW_MYSQL_PASSWORD: ${LIGHTCLAW_MYSQL_PASSWORD:-lightclaw_dev_app_pass}
       LIGHTCLAW_MYSQL_DATABASE: ${LIGHTCLAW_MYSQL_DATABASE:-lightclaw}
       LIGHTCLAW_MYSQL_POOL_SIZE: ${LIGHTCLAW_MYSQL_POOL_SIZE:-10}
+      LIGHTCLAW_REDIS_URL: ${LIGHTCLAW_REDIS_URL:-}
+      LIGHTCLAW_SESSION_LOCK_MODE: ${LIGHTCLAW_SESSION_LOCK_MODE:-}
+      LIGHTCLAW_SESSION_LOCK_TTL_MS: ${LIGHTCLAW_SESSION_LOCK_TTL_MS:-30000}
+      LIGHTCLAW_SESSION_LOCK_WAIT_MS: ${LIGHTCLAW_SESSION_LOCK_WAIT_MS:-10000}
+      LIGHTCLAW_RATE_LIMIT_BACKEND: ${LIGHTCLAW_RATE_LIMIT_BACKEND:-}
+      LIGHTCLAW_DISABLE_RUNNER_CACHE: ${LIGHTCLAW_DISABLE_RUNNER_CACHE:-false}
       LIGHTCLAW_MAX_CONCURRENT_RUNS: ${LIGHTCLAW_MAX_CONCURRENT_RUNS:-4}
       LIGHTCLAW_MAX_WAITING_RUNS: ${LIGHTCLAW_MAX_WAITING_RUNS:-64}
       LIGHTCLAW_PROVIDER_MAX_CONCURRENCY: ${LIGHTCLAW_PROVIDER_MAX_CONCURRENCY:-8}

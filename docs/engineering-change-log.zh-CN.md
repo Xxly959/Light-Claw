@@ -4033,3 +4033,34 @@ LightClaw 原有 `packages/lightclaw/Dockerfile` 仅是工具沙箱容器（Alpi
 实际边界：
 - 本次单元测试通过内存 `FakeRedisClient` 与 SQLite / MySQL mock pool 离线验证全部锁状态机与双实例协同路径；真实 `redis:7-alpine` + `mysql:8.4` + `nginx` 双容器进程验证将在 Commit 2 完成。
 
+
+# 2026-12-05（十四）：第二阶段子项 3（2/3）— 多实例 Compose 编排（Nginx + 2x App + MySQL + Redis）、联调实测与架构边界文档
+
+问题与动机：
+需要将多实例编排落地为可一键拉起的 Docker Compose 拓扑，在真实 `nginx:alpine` + `mysql:8.4` + `redis:7-alpine` + 双独立容器进程环境下端到端验证冷启动并发迁移、跨实例轮询、缓存失效重载、并发串行、跨实例幂等重放与共享限流，并将多实例一致性工程边界如实写入架构文档。
+
+核心实现：
+1. **Docker Compose 与 Nginx SSE 反向代理**（`docker-compose.multi.yml`、`deploy/nginx.conf`、`docker-compose.yml`、`.env.example`）：
+   - 新增 `deploy/nginx.conf`：upstream 轮询 `app-1:8080` 与 `app-2:8080`（`keepalive 32`），显式配置 `proxy_http_version 1.1`、`Connection ""`、`proxy_buffering off`、`proxy_cache off`、`chunked_transfer_encoding on`、`proxy_read_timeout 300s`，透出 `X-Upstream-Addr`。
+   - 新增 `docker-compose.multi.yml`：`mysql:8.4`（绑定 `127.0.0.1:13306`）、`redis:7-alpine`（绑定 `127.0.0.1:16379`，`redis-cli ping` 健康检查）、`app-1`/`app-2` 共享同一 `lightclaw_workspace` 并分别挂载独立控制卷 `lightclaw_control_1` 与 `lightclaw_control_2`（独立 `instance.lock` / `lightclaw-state.sqlite` / `.audit`）、`nginx:alpine` 统一对外暴露 `8080`。
+   - 同步为单实例 `docker-compose.yml` 补充 `redis:7-alpine` 服务及可选 `LIGHTCLAW_REDIS_URL` 等透传环境变量（默认留空维持零外部依赖内存态，可通过 `.env` 启用）。
+2. **数据库设计文档与后端架构边界补充**（`packages/lightclaw/docs/database-schema.zh-CN.md`、`packages/lightclaw/docs/backend-architecture.zh-CN.md`）：
+   - 更新 ER 图、索引与锁说明以纳入 `sessions.last_fencing_token`、`GET_LOCK` 迁移串行化及分布式启机核对。
+   - 如实写明：基于 `fencingToken` 的跨实例 runner 缓存驱逐与 `LIGHTCLAW_DISABLE_RUNNER_CACHE`；`context.jsonl` 相比 SQL 事务仍存在的极端窗口并发追加残留风险（虽已配续租失败即时 abort 与双次 `assertValid()` 校验）；独立 `controlDir`；有界等锁（`409`）/ Redis Fail-Closed（`503`）；单机共享卷与进程级 `GlobalRunScheduler`/`ProviderGovernor`（`N × limit`）边界。
+
+影响文件：
+- 新增：`deploy/nginx.conf`、`docker-compose.multi.yml`
+- 修改：`docker-compose.yml`、`.env.example`、`packages/lightclaw/docs/{database-schema,backend-architecture}.zh-CN.md`、`packages/lightclaw/CHANGELOG.md`、`docs/engineering-change-log.zh-CN.md`
+
+验证命令与观测结果：
+1. 真实 5 服务 Compose 联调（`docker compose -f docker-compose.multi.yml up -d --build`）：
+   - 5 个容器（`mysql:8.4`、`redis:7-alpine`、`app-1`、`app-2`、`nginx:alpine`）在空库首次冷启动并发下全部 `healthy`（验证 `SELECT GET_LOCK('lightclaw_schema_migrations', 30)` 有效防止 DDL 竞争）；`SHOW COLUMNS FROM lightclaw.sessions` 实见 `last_fencing_token bigint unsigned NOT NULL DEFAULT 0`，`schema_migrations` 存在版本 `1, 2, 3`。
+   - `/readyz` 返回 `200`，两端 `db.ok=true`、`redis.ok=true`，轮询命中 `app-1`（`172.18.0.4:8080`）与 `app-2`（`172.18.0.5:8080`）。
+   - 同会话连续 4 轮路由为 `['app-2', 'app-1', 'app-2', 'app-1']`，均正确加载前序磁盘 `context.jsonl` 返回 `[faux turn=1..4]`；同会话并发两条请求串行完成，历史 `seq` 严格 `1..12` 无缺无重；在 `app-1` 以 JSON 提交的 `Idempotency-Key` 在 `app-2` 以 `stream: true` SSE 跨格式重放成功并携带 `X-Idempotency-Replayed: true`。
+   - 启用 `LIGHTCLAW_RATE_LIMIT_ENABLED=true`（`CAPACITY=10, REFILL_PER_SEC=1, BACKEND=redis`）对单用户突发并发 20 请求：流量打散到 `[app-2, app-1]`，实测 `okCount=10`、`rlCount=10`、`errCount=0` 且 `429` 带 `Retry-After`；随后 `docker compose -f docker-compose.multi.yml down -v` 清理完毕。
+2. `npm run check` 与 6 文件 Vitest 定向回归将在提交前最终核验。
+
+实际边界：
+- 多实例高并发 `grafana/k6` 基准对比（单实例 vs 双实例 Nginx、双实例开启共享限流、双实例 SSE 长连接）将在 Commit 3 完成并落盘报告。
+
+

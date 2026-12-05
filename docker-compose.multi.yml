@@ -1,0 +1,146 @@
+x-app-env: &app-env
+  LIGHTCLAW_TRANSPORT: http
+  LIGHTCLAW_HTTP_HOST: 0.0.0.0
+  LIGHTCLAW_HTTP_PORT: "8080"
+  LIGHTCLAW_CONTROL_DIR: /var/lib/lightclaw/control
+  LIGHTCLAW_DB_DRIVER: ${LIGHTCLAW_DB_DRIVER:-mysql}
+  LIGHTCLAW_MYSQL_HOST: mysql
+  LIGHTCLAW_MYSQL_PORT: "3306"
+  LIGHTCLAW_MYSQL_USER: ${LIGHTCLAW_MYSQL_USER:-lightclaw_app}
+  LIGHTCLAW_MYSQL_PASSWORD: ${LIGHTCLAW_MYSQL_PASSWORD:-lightclaw_dev_app_pass}
+  LIGHTCLAW_MYSQL_DATABASE: ${LIGHTCLAW_MYSQL_DATABASE:-lightclaw}
+  LIGHTCLAW_MYSQL_POOL_SIZE: ${LIGHTCLAW_MYSQL_POOL_SIZE:-10}
+  LIGHTCLAW_REDIS_URL: ${LIGHTCLAW_REDIS_URL:-redis://redis:6379/0}
+  LIGHTCLAW_SESSION_LOCK_MODE: ${LIGHTCLAW_SESSION_LOCK_MODE:-redis}
+  LIGHTCLAW_SESSION_LOCK_TTL_MS: ${LIGHTCLAW_SESSION_LOCK_TTL_MS:-30000}
+  LIGHTCLAW_SESSION_LOCK_WAIT_MS: ${LIGHTCLAW_SESSION_LOCK_WAIT_MS:-10000}
+  LIGHTCLAW_RATE_LIMIT_BACKEND: ${LIGHTCLAW_RATE_LIMIT_BACKEND:-redis}
+  LIGHTCLAW_DISABLE_RUNNER_CACHE: ${LIGHTCLAW_DISABLE_RUNNER_CACHE:-false}
+  LIGHTCLAW_MAX_CONCURRENT_RUNS: ${LIGHTCLAW_MAX_CONCURRENT_RUNS:-4}
+  LIGHTCLAW_MAX_WAITING_RUNS: ${LIGHTCLAW_MAX_WAITING_RUNS:-64}
+  LIGHTCLAW_PROVIDER_MAX_CONCURRENCY: ${LIGHTCLAW_PROVIDER_MAX_CONCURRENCY:-8}
+  LIGHTCLAW_CHANNEL_CACHE_MAX_ENTRIES: ${LIGHTCLAW_CHANNEL_CACHE_MAX_ENTRIES:-128}
+  LIGHTCLAW_AUDIT_MAX_BYTES: ${LIGHTCLAW_AUDIT_MAX_BYTES:-16777216}
+  LIGHTCLAW_LLM_MODE: ${LIGHTCLAW_LLM_MODE:-mock}
+  LIGHTCLAW_FAUX_TTFT_MS: ${LIGHTCLAW_FAUX_TTFT_MS:-0}
+  LIGHTCLAW_FAUX_TOKENS_PER_SEC: ${LIGHTCLAW_FAUX_TOKENS_PER_SEC:-}
+  LIGHTCLAW_RATE_LIMIT_ENABLED: ${LIGHTCLAW_RATE_LIMIT_ENABLED:-false}
+  LIGHTCLAW_RATE_LIMIT_CAPACITY: ${LIGHTCLAW_RATE_LIMIT_CAPACITY:-20}
+  LIGHTCLAW_RATE_LIMIT_REFILL_PER_SEC: ${LIGHTCLAW_RATE_LIMIT_REFILL_PER_SEC:-5}
+  LIGHTCLAW_IDEMPOTENCY_TTL_MS: ${LIGHTCLAW_IDEMPOTENCY_TTL_MS:-86400000}
+  LIGHTCLAW_IDEMPOTENCY_LEASE_MS: ${LIGHTCLAW_IDEMPOTENCY_LEASE_MS:-60000}
+  LIGHTCLAW_MODEL_PROVIDER: ${LIGHTCLAW_MODEL_PROVIDER:-deepseek}
+  LIGHTCLAW_MODEL_ID: ${LIGHTCLAW_MODEL_ID:-deepseek-v4-flash}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+  LIGHTCLAW_HTTP_API_KEYS: ${LIGHTCLAW_HTTP_API_KEYS:-lc_demo_alice_key:alice,lc_demo_bob_key:bob}
+  LIGHTCLAW_OPS_AUTH_TOKEN: ${LIGHTCLAW_OPS_AUTH_TOKEN:-lc_demo_ops_token}
+
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-lightclaw_dev_root_pass}
+      MYSQL_DATABASE: ${LIGHTCLAW_MYSQL_DATABASE:-lightclaw}
+      MYSQL_USER: ${LIGHTCLAW_MYSQL_USER:-lightclaw_app}
+      MYSQL_PASSWORD: ${LIGHTCLAW_MYSQL_PASSWORD:-lightclaw_dev_app_pass}
+    ports:
+      - "127.0.0.1:${MYSQL_HOST_PORT:-13306}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u\"$$MYSQL_USER\" -p\"$$MYSQL_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${REDIS_HOST_PORT:-16379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 3s
+
+  app-1:
+    image: lightclaw-app:local
+    build:
+      context: .
+      dockerfile: Dockerfile.app
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      <<: *app-env
+      LIGHTCLAW_INSTANCE_ID: app-1
+    volumes:
+      # 多实例仅共享单机 workspace（context.jsonl）；每个实例独占独立的 control 目录与 SQLite 控制库。
+      - lightclaw_workspace:/var/lib/lightclaw/workspace
+      - lightclaw_control_1:/var/lib/lightclaw/control
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8080/readyz').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 10s
+
+  app-2:
+    image: lightclaw-app:local
+    build:
+      context: .
+      dockerfile: Dockerfile.app
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      <<: *app-env
+      LIGHTCLAW_INSTANCE_ID: app-2
+    volumes:
+      - lightclaw_workspace:/var/lib/lightclaw/workspace
+      - lightclaw_control_2:/var/lib/lightclaw/control
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8080/readyz').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 10s
+
+  nginx:
+    image: nginx:alpine
+    restart: unless-stopped
+    depends_on:
+      app-1:
+        condition: service_healthy
+      app-2:
+        condition: service_healthy
+    ports:
+      - "${LIGHTCLAW_HTTP_PORT:-8080}:8080"
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+
+volumes:
+  mysql_data:
+  lightclaw_workspace:
+  lightclaw_control_1:
+  lightclaw_control_2:
