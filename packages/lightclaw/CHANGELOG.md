@@ -25,6 +25,7 @@
 
 ### Added
 
+- Mount HTTP session CRUD (`/api/v1/sessions`), SSE streaming (`POST /api/v1/sessions/:id/messages`), `/openapi.json`, and `/docs` on `OpsHttpServer` (`src/ops/server.ts`, `src/http/session-service.ts`) with `LIGHTCLAW_TRANSPORT=http`, `LIGHTCLAW_DB_DRIVER=sqlite|mysql`, `@mariozechner/pi-ai` faux `LIGHTCLAW_LLM_MODE=mock`, and default `untrusted` HTTP tool trust enforcement.
 - Add HTTP protocol envelope and error codes (`src/http/protocol.ts`), multi-user `timingSafeEqual` API key authentication (`src/http/auth.ts`), TypeBox request/response schemas and validator (`src/http/schemas.ts`), and zero-CDN OpenAPI 3.1.0 `/openapi.json` + `/docs` generator (`src/http/openapi.ts`).
 - Add `SessionRepository` storage abstraction (`src/storage/session-repository.ts`, `factory.ts`), SQLite schema v2 `sessions`/`messages` tables with cursor pagination and `EXPLAIN QUERY PLAN` helper (`src/storage/sqlite-store.ts`), and MySQL 8 `mysql2/promise` pool adapter + SHA-256 checksummed migrations (`src/storage/mysql-store.ts`, `migrations/mysql/001_sessions_messages.sql`).
 - Add SQLite WAL control store and incremental FTS5 cold-archive index (`src/storage/sqlite-store.ts`), cross-channel `GlobalRunScheduler` + shared 3-state `ProviderGovernor` circuit breaker + `TokenBucketLimiter` (`src/concurrency/`), per-server MCP `maxConcurrentCalls` bulkhead, and native `OpsHttpServer` + Prometheus `/metrics` (`src/ops/`), with `lightclaw-audit` SQLite `--since`/`--until`/`--stats` querying and `scripts/bench-backend.mjs`.

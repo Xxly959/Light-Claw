@@ -3794,3 +3794,30 @@ LightClaw 原有 `OpsHttpServer` 仅返回简单 `{ error }`，缺乏统一 REST
 
 实际边界：
 - 本步完成协议、鉴权、Schema 校验与文档生成器及其单元测试；具体 `/api/v1/sessions*` 路由与 SSE 推送将在子项 3 挂载到 `OpsHttpServer`。
+
+
+# 2026-12-05（六）：第一阶段子项 3 — 单端口挂载 HTTP 会话 API、SSE 流式输出与 Faux 模式
+
+问题与动机：
+LightClaw 需要支持无飞书/Slack 凭证直接以标准 HTTP/SSE 后端运行，并严格隔离多用户工具权限、持久化外部历史与计费记录，同时保留通道 `context.jsonl` 作为模型上下文主存储。
+
+核心实现：
+1. **双存储边界与会话服务**（`packages/lightclaw/src/http/session-service.ts`）：
+   - 会话映射通道 `http-<session_id>`，`context.jsonl` 负责模型推理上下文；`sessions` / `messages` 表负责对外历史查询与 token/cost 计费累加。
+   - 用户消息在推理前落库，助手消息在推理结束后落库（含失败 `stop_reason=error` 与中断 `stop_reason=aborted`）；`DELETE` 会中断在途推理、释放缓存 runner、级联删库并清理通道与控制子目录。
+2. **复用 `OpsHttpServer` 单端口挂载与真流式 SSE**（`src/ops/server.ts`、`src/transport.ts`、`src/agent.ts`）：
+   - `ChatContext` 新增 `onTextDelta` 回调，`agent.ts` 订阅 `message_update` (`text_delta`) 实时推送分片；`/api/v1/sessions*`、`POST /api/v1/sessions/:id/messages`（JSON & `text/event-stream` SSE）、`/openapi.json`、`/docs` 直接挂载到现有 `OpsHttpServer`，并在 `req.on("close")` 触发 `AbortController` 取消推理。
+   - `IdleResourceCache` 新增 `evict()`，HTTP 运行期间通过引用计数保护活跃 runner 不被空闲淘汰。
+3. **`LIGHTCLAW_TRANSPORT=http` 与复用 `@mariozechner/pi-ai` Faux Provider**（`src/config.ts`、`src/runtime.ts`、`src/main.ts`、`src/policy/trust.ts`）：
+   - `LIGHTCLAW_LLM_MODE=mock` 直接复用 `registerFauxProvider`，无需手写模型桩与真实 API Key；HTTP 模式未命中可信名单时强制降级为 `untrusted`，高风险工具调用被策略引擎拦截并审计。
+
+影响文件：
+- 新增：`packages/lightclaw/src/http/session-service.ts`、`packages/lightclaw/test/http-session-api.test.ts`
+- 修改：`packages/lightclaw/src/ops/server.ts`、`packages/lightclaw/src/runtime.ts`、`packages/lightclaw/src/main.ts`、`packages/lightclaw/src/config.ts`、`packages/lightclaw/src/agent.ts`、`packages/lightclaw/src/transport.ts`、`packages/lightclaw/src/platform-text.ts`、`packages/lightclaw/src/prompt-builder.ts`、`packages/lightclaw/src/policy/trust.ts`、`packages/lightclaw/src/idle-cache.ts`、`packages/lightclaw/src/index.ts`、`packages/lightclaw/CHANGELOG.md`、`docs/engineering-change-log.zh-CN.md`
+
+验证命令与观测结果：
+1. `npm run check`（仓库根目录）：退出码 `0`（793 个文件零报错零警告，`tsgo --noEmit`、`check:browser-smoke`、`packages/web-ui` 全通过）。
+2. `cd packages/lightclaw && TMPDIR=/private/tmp npx tsx ../../node_modules/vitest/dist/cli.js --run test/ops-server.test.ts test/http-protocol-auth.test.ts test/http-session-api.test.ts test/mcp-policy-integration.test.ts test/config.test.ts`：退出码 `0`，`Test Files 5 passed (5)`，`Tests 38 passed (38)`。
+
+实际边界：
+- 本步单测基于 SQLite 模式与 `@mariozechner/pi-ai` faux provider 验证了双存储重启恢复、游标分页、401/404 隔离、真实 TCP SSE 流与 `untrusted` 工具拦截；真实 MySQL 8 连接与 `EXPLAIN` 验证将在子项 4 执行。

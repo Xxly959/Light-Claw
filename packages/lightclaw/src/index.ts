@@ -2,7 +2,7 @@
 
 export { ProviderGovernor, type ProviderGovernorOptions, TokenBucketLimiter } from "./concurrency/rate-limiter.js";
 export { GlobalRunScheduler, type GlobalSchedulerOptions, type SchedulerSnapshot } from "./concurrency/scheduler.js";
-export type { LightClawConfig, LightClawFeatures, TransportKind } from "./config.js";
+export type { LightClawConfig, LightClawFeatures, LlmExecutionMode, TransportKind } from "./config.js";
 export { loadConfig } from "./config.js";
 export { featureEnabled } from "./features.js";
 export {
@@ -31,6 +31,18 @@ export {
 	SendMessageBodySchema,
 	validateSchema,
 } from "./http/schemas.js";
+export {
+	HttpSessionService,
+	type HttpSessionServiceOptions,
+	httpChannelIdForSession,
+	type MessageDto,
+	type SendSessionMessageInput,
+	type SendSessionMessageResult,
+	type SessionDto,
+	type SessionStreamEvent,
+	toMessageDto,
+	toSessionDto,
+} from "./http/session-service.js";
 export type { McpManager } from "./mcp/manager.js";
 export { createMcpManager } from "./mcp/manager.js";
 export type { McpServerConfig, McpServerSnapshot } from "./mcp/types.js";

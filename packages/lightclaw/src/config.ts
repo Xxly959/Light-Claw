@@ -1,10 +1,14 @@
 export { featureEnabled } from "./features.js";
 
+import { parseHttpApiKeys } from "./http/auth.js";
 import { loadMcpServerConfigs } from "./mcp/config.js";
 import type { McpServerConfig } from "./mcp/types.js";
 import { parseModelPricingJson } from "./pricing.js";
+import type { SessionDbDriver } from "./storage/factory.js";
+import type { MysqlStoreConfig } from "./storage/mysql-store.js";
 
-export type TransportKind = "feishu" | "slack";
+export type TransportKind = "feishu" | "slack" | "http";
+export type LlmExecutionMode = "live" | "mock";
 
 export interface LightClawFeatures {
 	goals: boolean;
@@ -97,6 +101,10 @@ export interface LightClawConfig {
 	opsHost?: string;
 	opsPort?: number;
 	opsAuthToken?: string;
+	dbDriver?: SessionDbDriver;
+	mysql?: MysqlStoreConfig;
+	llmMode?: LlmExecutionMode;
+	httpApiKeys?: Record<string, string>;
 }
 
 function splitList(value: string | undefined): string[] {
@@ -217,11 +225,32 @@ export function loadConfigForDiagnostics(env: NodeJS.ProcessEnv = process.env): 
 
 function loadBase(env: NodeJS.ProcessEnv = process.env): LightClawConfig {
 	const transportValue = env.LIGHTCLAW_TRANSPORT?.trim().toLowerCase() || "feishu";
-	if (transportValue !== "feishu" && transportValue !== "slack") {
-		throw new Error("LIGHTCLAW_TRANSPORT 只支持 feishu 或 slack");
+	if (transportValue !== "feishu" && transportValue !== "slack" && transportValue !== "http") {
+		throw new Error("LIGHTCLAW_TRANSPORT 只支持 feishu、slack 或 http");
 	}
 	const features = loadFeatures(env);
-	const transport: TransportKind = features.feishu ? transportValue : "slack";
+	const transport: TransportKind = transportValue === "http" ? "http" : features.feishu ? transportValue : "slack";
+	const dbDriver = parseEnum(env.LIGHTCLAW_DB_DRIVER, ["sqlite", "mysql"] as const, "LIGHTCLAW_DB_DRIVER", "sqlite");
+	const llmMode = parseEnum(env.LIGHTCLAW_LLM_MODE, ["live", "mock"] as const, "LIGHTCLAW_LLM_MODE", "live");
+	const httpApiKeys = parseHttpApiKeys({
+		keysCsv: env.LIGHTCLAW_HTTP_API_KEYS,
+		keysJson: env.LIGHTCLAW_HTTP_API_KEYS_JSON,
+	});
+	const mysqlUrl = env.LIGHTCLAW_MYSQL_URL?.trim() || undefined;
+	const mysqlPort = optionalPort(env.LIGHTCLAW_MYSQL_PORT, "LIGHTCLAW_MYSQL_PORT") ?? 3306;
+	const mysqlPoolSize = positiveInteger(env.LIGHTCLAW_MYSQL_POOL_SIZE, 10, "LIGHTCLAW_MYSQL_POOL_SIZE", 128);
+	const mysql: MysqlStoreConfig | undefined =
+		dbDriver === "mysql" || mysqlUrl || env.LIGHTCLAW_MYSQL_HOST?.trim() || env.LIGHTCLAW_MYSQL_DATABASE?.trim()
+			? {
+					url: mysqlUrl,
+					host: env.LIGHTCLAW_MYSQL_HOST?.trim() || "127.0.0.1",
+					port: mysqlPort,
+					user: env.LIGHTCLAW_MYSQL_USER?.trim() || "root",
+					password: env.LIGHTCLAW_MYSQL_PASSWORD ?? "",
+					database: env.LIGHTCLAW_MYSQL_DATABASE?.trim() || "lightclaw",
+					connectionLimit: mysqlPoolSize,
+				}
+			: undefined;
 	if (env.LIGHTCLAW_CONTROL_DIR !== undefined && !env.LIGHTCLAW_CONTROL_DIR.trim())
 		throw new Error("LIGHTCLAW_CONTROL_DIR 不能为空");
 
@@ -365,19 +394,38 @@ function loadBase(env: NodeJS.ProcessEnv = process.env): LightClawConfig {
 			? positiveInteger(env.LIGHTCLAW_PROVIDER_RPM, 60, "LIGHTCLAW_PROVIDER_RPM", 10_000)
 			: undefined,
 		...(() => {
-			const opsHost = env.LIGHTCLAW_OPS_HOST?.trim() || "127.0.0.1";
-			const opsPort = optionalPort(env.LIGHTCLAW_OPS_PORT, "LIGHTCLAW_OPS_PORT");
+			const opsHost =
+				(transport === "http" ? env.LIGHTCLAW_HTTP_HOST?.trim() : undefined) ||
+				env.LIGHTCLAW_OPS_HOST?.trim() ||
+				"127.0.0.1";
+			const rawHttpPort =
+				transport === "http" ? optionalPort(env.LIGHTCLAW_HTTP_PORT, "LIGHTCLAW_HTTP_PORT") : undefined;
+			const opsPort =
+				rawHttpPort ??
+				optionalPort(env.LIGHTCLAW_OPS_PORT, "LIGHTCLAW_OPS_PORT") ??
+				(transport === "http" ? 8080 : undefined);
 			const opsAuthToken = env.LIGHTCLAW_OPS_AUTH_TOKEN?.trim() || undefined;
 			if (opsPort !== undefined && !isLoopbackOpsHost(opsHost) && !opsAuthToken) {
 				throw new Error(`LIGHTCLAW_OPS_HOST=${opsHost} 为非回环地址，必须设置 LIGHTCLAW_OPS_AUTH_TOKEN`);
 			}
+			if (transport === "http" && !isLoopbackOpsHost(opsHost) && Object.keys(httpApiKeys).length === 0) {
+				throw new Error(`HTTP 监听非回环地址 ${opsHost} 时必须设置 LIGHTCLAW_HTTP_API_KEYS`);
+			}
 			return { opsHost, opsPort, opsAuthToken };
 		})(),
+		dbDriver,
+		mysql,
+		llmMode,
+		httpApiKeys: Object.keys(httpApiKeys).length > 0 ? httpApiKeys : undefined,
 	};
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): LightClawConfig {
 	const base = loadBase(env);
+
+	if (base.transport === "http") {
+		return base;
+	}
 
 	if (base.transport === "feishu") {
 		return {

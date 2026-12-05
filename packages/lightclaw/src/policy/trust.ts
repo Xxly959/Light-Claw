@@ -13,12 +13,13 @@ export interface TrustInput {
 	origin: ChatEventOrigin;
 	user: string;
 	trustedUserIds: readonly string[];
+	/** 多用户 HTTP 服务等场景下，未命中显式可信名单时默认降级为 untrusted。 */
+	defaultUntrusted?: boolean;
 }
 
 export function resolveTrust(input: TrustInput): TrustLevel {
 	// Scheduling/recovery/continuation retain the originating actor, never grant trust by entry point.
-	// 未配置名单：保持加固前行为。是否开启降级由部署方显式决定。
-	if (input.trustedUserIds.length === 0) return "trusted";
+	if (input.trustedUserIds.length === 0) return input.defaultUntrusted ? "untrusted" : "trusted";
 	return input.trustedUserIds.includes(input.user.trim()) ? "trusted" : "untrusted";
 }
 

@@ -1,5 +1,6 @@
 /** Conservative preview limits; authoritative responses stay in the local session. */
-export function fitPlatformText(text: string, kind: "slack" | "feishu"): string {
+export function fitPlatformText(text: string, kind: "slack" | "feishu" | "http"): string {
+	if (kind === "http") return text;
 	const fits = (value: string) =>
 		kind === "slack" ? value.length <= 35_000 : Buffer.byteLength(JSON.stringify({ text: value }), "utf8") <= 18_000;
 	if (fits(text)) return text;

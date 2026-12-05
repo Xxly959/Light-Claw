@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { type Api, type FauxProviderRegistration, type Model, registerFauxProvider } from "@mariozechner/pi-ai";
 import {
 	type AgentRunner,
 	type AgentRunnerOverrides,
@@ -32,6 +33,9 @@ import {
 	resolveControlDirectory,
 } from "./goals/control.js";
 import { GoalStore } from "./goals/store.js";
+import { HttpApiKeyAuthenticator } from "./http/auth.js";
+import { buildOpenApiDocument, renderOfflineDocsHtml } from "./http/openapi.js";
+import { HttpSessionService } from "./http/session-service.js";
 import { CacheCapacityError, IdleResourceCache } from "./idle-cache.js";
 import * as log from "./log.js";
 import { createMcpManager, type McpManager } from "./mcp/manager.js";
@@ -47,6 +51,8 @@ import { handlePromptWorkflow } from "./prompt-workflow.js";
 import { handleRecoveryCommand } from "./recovery-control.js";
 import { diagnosticText } from "./redaction.js";
 import { assertNoUnconfirmedDockerTasks, type SandboxConfig } from "./sandbox.js";
+import { createSessionRepository } from "./storage/factory.js";
+import type { SessionRepository } from "./storage/session-repository.js";
 import { SqliteControlStore } from "./storage/sqlite-store.js";
 import { ChannelStore } from "./store.js";
 import { withTimeout } from "./timeouts.js";
@@ -77,6 +83,9 @@ export interface RuntimeOptions {
 	onRun?: (event: ChatEvent, result: AgentRunResult) => void;
 	mcpManager?: McpManager;
 	sqliteStore?: SqliteControlStore;
+	sessionRepository?: SessionRepository;
+	fauxProvider?: FauxProviderRegistration;
+	modelOverride?: Model<Api>;
 }
 
 /**
@@ -114,6 +123,10 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 	const controlLock = acquireControlLock(controlDir);
 	const ownsSqliteStore = options.sqliteStore === undefined && config.sqliteEnabled !== false;
 	let sqliteStore: SqliteControlStore | undefined = options.sqliteStore;
+	let sessionRepository: SessionRepository | undefined = options.sessionRepository;
+	let ownsSessionRepository = false;
+	let fauxProvider: FauxProviderRegistration | undefined = options.fauxProvider;
+	let ownsFauxProvider = false;
 	try {
 		if (!sqliteStore && config.sqliteEnabled !== false) {
 			sqliteStore = new SqliteControlStore(join(controlDir, "lightclaw-state.sqlite"));
@@ -121,7 +134,44 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 		if (sqliteStore) {
 			registerAuditSqliteSink(workingDir, sqliteStore);
 		}
+		if (!sessionRepository && config.transport === "http") {
+			const dbDriver = config.dbDriver ?? "sqlite";
+			sessionRepository = createSessionRepository({
+				driver: dbDriver,
+				controlDir,
+				sqliteStore: dbDriver === "sqlite" ? sqliteStore : undefined,
+				mysql: config.mysql,
+			});
+			ownsSessionRepository = dbDriver === "mysql" || sqliteStore === undefined;
+		}
+		if (sessionRepository) {
+			await sessionRepository.init();
+		}
+		if (!fauxProvider && config.llmMode === "mock") {
+			const fauxApiName = `faux-${process.pid}-${randomUUID().slice(0, 6)}`;
+			fauxProvider = registerFauxProvider({
+				api: fauxApiName,
+				provider: "faux",
+				models: [
+					{
+						id: config.modelId || "faux-1",
+						name: "Faux Model",
+						reasoning: false,
+						input: ["text", "image"],
+						cost: { input: 0.1, output: 0.2, cacheRead: 0.02, cacheWrite: 0.05 },
+						contextWindow: 128_000,
+						maxTokens: 16_384,
+					},
+				],
+				tokenSize: { min: 1, max: 2 },
+			});
+			ownsFauxProvider = true;
+		}
 	} catch (error) {
+		if (ownsFauxProvider) fauxProvider?.unregister();
+		if (ownsSessionRepository) await sessionRepository?.close().catch(() => {});
+		unregisterAuditSqliteSink(workingDir);
+		if (ownsSqliteStore) sqliteStore?.close();
 		controlLock.release();
 		throw error;
 	}
@@ -263,6 +313,11 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 					sharedModelRouters,
 					providerGovernor,
 					metrics,
+					...(options.modelOverride
+						? { model: options.modelOverride, apiKey: "faux-local-key" }
+						: fauxProvider
+							? { model: fauxProvider.getModel(), apiKey: "faux-local-key" }
+							: {}),
 					...(mcpTools && mcpTools.length > 0 ? { mcpTools } : {}),
 				}),
 				stopRequested: false,
@@ -840,6 +895,37 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 	};
 
 	const transport = options.createTransport(handler, inbox);
+	const sessionService = sessionRepository
+		? new HttpSessionService({
+				config,
+				workingDir,
+				controlDir,
+				repository: sessionRepository,
+				scheduler,
+				getOrCreateRunner: (channelId) => {
+					const state = getState(channelId);
+					state.inUse++;
+					let released = false;
+					return {
+						runner: state.runner,
+						store: state.store,
+						goals: state.goals,
+						release: () => {
+							if (!released) {
+								released = true;
+								state.inUse = Math.max(0, state.inUse - 1);
+							}
+						},
+					};
+				},
+				releaseChannelState: (channelId) => {
+					channelStates.evict(channelId);
+				},
+				sandbox,
+				fauxProvider,
+				modelOverride: options.modelOverride,
+			})
+		: undefined;
 	const opsServer =
 		config.opsPort !== undefined
 			? new OpsHttpServer({
@@ -854,15 +940,20 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 							ready: runtimeReady,
 						},
 					}),
-					getReady: () => ({
-						ready: runtimeReady && !stopping,
-						detail: {
-							ready: runtimeReady,
-							stopping,
-							platform: transport.connectionStatus?.() ?? "unverified",
-							mcp: mcpManager?.status() ?? [],
-						},
-					}),
+					getReady: async () => {
+						const dbHealth = sessionRepository ? await sessionRepository.healthCheck() : undefined;
+						const ready = runtimeReady && !stopping && (dbHealth ? dbHealth.ok : true);
+						return {
+							ready,
+							detail: {
+								ready,
+								stopping,
+								platform: transport.connectionStatus?.() ?? "unverified",
+								mcp: mcpManager?.status() ?? [],
+								...(dbHealth ? { db: dbHealth } : {}),
+							},
+						};
+					},
 					getStatus: () => ({
 						pid: process.pid,
 						ready: runtimeReady,
@@ -890,6 +981,14 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 							})
 						: undefined,
 					getMcpStatus: () => mcpManager?.status() ?? [],
+					sessionApi: sessionService
+						? {
+								auth: new HttpApiKeyAuthenticator(config.httpApiKeys ?? {}),
+								service: sessionService,
+								openApiDoc: buildOpenApiDocument(),
+								docsHtml: renderOfflineDocsHtml(),
+							}
+						: undefined,
 				})
 			: undefined;
 	const eventsWatcher = createEventsWatcher(workingDir, transport, {
@@ -917,6 +1016,7 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 			log.logWarning("Shutdown health write failed; continuing cancellation/drain", diagnosticText(String(error)));
 		}
 		inbox.stopAdmission();
+		sessionService?.abortAll();
 		for (const run of promptRuns.values()) run.controller.abort();
 		eventsWatcher.stop();
 		for (const state of channelStates.values()) {
@@ -936,6 +1036,12 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 				await mcpManager?.close();
 				await opsServer?.stop();
 			} finally {
+				if (ownsFauxProvider) {
+					fauxProvider?.unregister();
+				}
+				if (ownsSessionRepository) {
+					await sessionRepository?.close();
+				}
 				metrics.stopEventLoopMonitor();
 				unregisterAuditSqliteSink(workingDir);
 				if (ownsSqliteStore) {
@@ -1038,6 +1144,8 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 		goalStore,
 		mcpManager,
 		sqliteStore,
+		sessionRepository,
+		sessionService,
 		scheduler,
 		providerGovernor,
 		metrics,

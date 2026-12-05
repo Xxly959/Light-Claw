@@ -116,6 +116,28 @@ for (const [channelId, container] of Object.entries(config.channelContainers ?? 
 	});
 }
 
+import type { ChatTransport } from "./transport.js";
+
+function createPassiveHttpTransport(): ChatTransport {
+	return {
+		kind: "http",
+		connectionStatus: () => "connected",
+		start: async () => {},
+		stop: async () => {},
+		getUser: (id) => ({ id, userName: id, displayName: id }),
+		getChannel: (id) => ({ id, name: id }),
+		getAllUsers: () => [],
+		getAllChannels: () => [],
+		postMessage: async () => "http-msg",
+		updateMessage: async () => {},
+		deleteMessage: async () => {},
+		postInThread: async () => "http-thread",
+		uploadFile: async () => {},
+		logBotResponse: () => {},
+		enqueueEvent: () => false,
+	};
+}
+
 const sharedStore = new ChannelStore({ workingDir, botToken: config.slack?.botToken });
 const runtime = await startupStep(() =>
 	createLightClawRuntime({
@@ -123,6 +145,9 @@ const runtime = await startupStep(() =>
 		workingDir,
 		sandbox,
 		createTransport: (handler, inbox) => {
+			if (config.transport === "http") {
+				return createPassiveHttpTransport();
+			}
 			return config.transport === "slack" && config.slack
 				? new SlackBot(handler, {
 						...config.slack,

@@ -43,7 +43,7 @@ export interface ChatChannel {
 }
 
 export interface ChatTransport {
-	readonly kind: "feishu" | "slack";
+	readonly kind: "feishu" | "slack" | "http";
 	readonly inbox?: DurableInbox;
 	readonly queueWaitMs?: number;
 	readonly queueCapacity?: number;
@@ -114,6 +114,7 @@ export interface ChatContext {
 	recordUsage?(usage: RunUsageFooter): Promise<void>;
 	recordGoalOutcome?(goal: RunGoalActionView): void;
 	recordErrorDetail?(detail: string): void;
+	onTextDelta?(delta: string): void;
 }
 
 export interface ChatHandler {

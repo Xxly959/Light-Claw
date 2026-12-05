@@ -211,7 +211,9 @@ Global MEMORY.md, skills/ and events/ are NOT mounted in this container. The glo
 	const formattingSection =
 		transport === "feishu"
 			? "Replies are rendered in Feishu interactive Markdown cards.\nUse concise Markdown when helpful (**bold**, inline `code`, fenced code blocks, bullet lists, and compact tables). Avoid unnecessary walls of text."
-			: "Messages are sent as plain text and are NOT rendered as Markdown.\nDo NOT use markdown syntax (**bold**, [links](url), headings) — write plain sentences with line breaks.";
+			: transport === "http"
+				? "Replies are returned via HTTP JSON/SSE API.\nUse concise Markdown when helpful (**bold**, inline `code`, fenced code blocks, bullet lists, and compact tables)."
+				: "Messages are sent as plain text and are NOT rendered as Markdown.\nDo NOT use markdown syntax (**bold**, [links](url), headings) — write plain sentences with line breaks.";
 
 	const builtinToolEntries: Array<{ name: string; line: string }> = [
 		{

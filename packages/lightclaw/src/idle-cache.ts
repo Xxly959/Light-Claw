@@ -75,6 +75,13 @@ export class IdleResourceCache<T> {
 		}
 	}
 
+	evict(key: string): boolean {
+		const entry = this.entries.get(key);
+		if (!entry) return false;
+		if (this.isBusy(entry.value)) return false;
+		return this.remove(key, entry.value);
+	}
+
 	close(): void {
 		this.closed = true;
 		clearInterval(this.timer);

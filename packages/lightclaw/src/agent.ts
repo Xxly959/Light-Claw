@@ -124,6 +124,8 @@ export interface AgentRunnerOverrides {
 	quiet?: boolean;
 	/** 审批票据存储；缺省时审批类裁决一律拒绝，避免无票据放行。 */
 	approvals?: ApprovalStore;
+	/** 强制默认来源信任为 untrusted（HTTP 等多用户模式使用）。 */
+	defaultUntrusted?: boolean;
 	sqliteStore?: SqliteControlStore;
 	sharedModelRouters?: Map<string, ModelRouter>;
 	providerGovernor?: ProviderGovernor;
@@ -669,6 +671,7 @@ export function createAgentRunner(
 					origin: "platform",
 					user: runState.ctx?.message.user ?? "",
 					trustedUserIds: config.trustedUserIds ?? [],
+					defaultUntrusted: overrides.defaultUntrusted ?? config.transport === "http",
 				})
 			: "trusted";
 
@@ -962,6 +965,10 @@ export function createAgentRunner(
 			const agentEvent = event as AgentEvent & { type: "message_start" };
 			if (agentEvent.message.role === "assistant") {
 				runnerLog.logResponseStart(logCtx);
+			}
+		} else if (event.type === "message_update") {
+			if (event.assistantMessageEvent.type === "text_delta" && event.assistantMessageEvent.delta) {
+				ctx.onTextDelta?.(event.assistantMessageEvent.delta);
 			}
 		} else if (event.type === "message_end") {
 			const agentEvent = event as AgentEvent & { type: "message_end" };
