@@ -4184,3 +4184,34 @@ LightClaw 原有 `packages/lightclaw/Dockerfile` 仅是工具沙箱容器（Alpi
 
 
 
+
+
+## 2026-12-05 项目收尾整理：仓库卫生清理、首页门面刷新与 5 个真实踩坑精讲文档
+
+工程问题与触发背景：
+- 阶段 1 与阶段 2 的多实例 HTTP/SSE、分布式锁、异步 Runs、压测报告与飞书修复均已提交在本地 `codex/memory-retrieval` 分支，但 Git 索引中仍长期保留 3,685 个 `docs/diagnosis/` 与 `docs/experiments/` 历史暂存删除、5 个继承自上游 `pi-mono` 的自动关闭 issue/PR workflow、`.env`/文档中的 `rtk proxy` 前缀、待提交的 4 篇子文档升级以及已滞后的仓库首页 [README.md](file:///Users/x/Light-Claw/README.md)。
+- 同时需要将压测配额触发 Fail-Closed `503`、连接池拐点与双实例缓存失效、崩溃分裂补偿、SSE 断线续传切流与飞书扁平 `post` 发图 5 个真实工程问题沉淀为带 Mermaid 图与源码定位的可白板复盘文档。
+
+核心改动与工作区边界：
+1. **仓库卫生与子文档收口**（拆分独立本地提交，不推远端、不合入 `main`）：
+   - 完成取消跟踪 `docs/diagnosis/`（3,440 文件）与 `docs/experiments/`（245 文件），确认 [core-capabilities-verified.zh-CN.md](file:///Users/x/Light-Claw/packages/lightclaw/docs/core-capabilities-verified.zh-CN.md) 与 [recovery.zh-CN.md](file:///Users/x/Light-Claw/packages/lightclaw/docs/recovery.zh-CN.md) 引用的 `docs/verification/`、`docs/history/`、`docs/reports/` 保持跟踪；
+   - 更新 [.gitignore](file:///Users/x/Light-Claw/.gitignore)（屏蔽 `/*.docx` 与 `/docs/experiments/`），移除 5 个上游维护门禁 workflow（`approve-contributor.yml`、`build-binaries.yml`、`issue-gate.yml`、`openclaw-gate.yml`、`pr-gate.yml`，保留 `ci.yml` 与 `deploy.yml`）；
+   - 清理 [eval/diagnosis.md](file:///Users/x/Light-Claw/eval/diagnosis.md)、[eval/external-sources.md](file:///Users/x/Light-Claw/eval/external-sources.md) 与 [packages/lightclaw/scripts/acceptance-plan.mjs](file:///Users/x/Light-Claw/packages/lightclaw/scripts/acceptance-plan.mjs) 中的 `rtk proxy` 前缀，并提交已对齐当前运行时架构的 4 篇子文档（[packages/lightclaw/README.md](file:///Users/x/Light-Claw/packages/lightclaw/README.md)、[packages/lightclaw/README.zh-CN.md](file:///Users/x/Light-Claw/packages/lightclaw/README.zh-CN.md)、[architecture.zh-CN.md](file:///Users/x/Light-Claw/packages/lightclaw/docs/architecture.zh-CN.md)、[learning-path.zh-CN.md](file:///Users/x/Light-Claw/packages/lightclaw/docs/learning-path.zh-CN.md)）；
+   - **刻意隔离的在途实验改动（留在工作区未提交、未回滚）**：包含混有 `i10/i11` 实验说明的 `eval/REPRODUCE.md`、其余 `eval/` 未提交修改、未跟踪的 `eval/harness/ext_*` / `roadmap.md`，以及 `packages/lightclaw/src/memory/abstention-guard.ts` 与 `packages/lightclaw/test/memory-closed-loop.test.ts`。
+   - **提交钩子问题排查与修复**：首次提交时因 [.husky/pre-commit](file:///Users/x/Light-Claw/.husky/pre-commit) 使用 `git diff --cached --name-only` 收集重暂存列表，触发对已 `.gitignore` 且仅在索引中删除的 `docs/diagnosis/*` 执行 `git add` 并报错中止；将重暂存列表收窄为 `git diff --cached --name-only --diff-filter=d`（保留全部 formatting / lint / `tsgo` / browser-smoke 检查）后通过 `sh -n` 校验与完整 hook 提交。
+2. **首页门面刷新与 5 个踩坑精讲文档**：
+   - 更新仓库根 [README.md](file:///Users/x/Light-Claw/README.md) 首屏标题、导航栏、第 4 条 HTTP/SSE 后端亮点、系统演进源码统计（核对 `packages/lightclaw/src` 约 `2.96 万行`、测试文件 `83` 个）与专题索引；
+   - 新增 [troubleshooting-deep-dive.zh-CN.md](file:///Users/x/Light-Claw/packages/lightclaw/docs/troubleshooting-deep-dive.zh-CN.md)，系统记录 5 个真实踩坑的现场数据、Mermaid 时序/流程图、精确源码位置、工程取舍与面试追问应答。
+
+影响文件：
+- 卫生清理提交：`docs/diagnosis/*`（3,440 取消跟踪）、`docs/experiments/*`（245 取消跟踪）、`.github/workflows/{approve-contributor,build-binaries,issue-gate,openclaw-gate,pr-gate}.yml`（删除）、`.gitignore`、`.husky/pre-commit`、`eval/diagnosis.md`、`eval/external-sources.md`、`packages/lightclaw/scripts/acceptance-plan.mjs`、`packages/lightclaw/{README,README.zh-CN}.md`、`packages/lightclaw/docs/{architecture,learning-path}.zh-CN.md`
+- 门面与踩坑文档提交：`README.md`、`packages/lightclaw/docs/troubleshooting-deep-dive.zh-CN.md`、`docs/engineering-change-log.zh-CN.md`
+
+验证命令与观测结果：
+1. `npm run check`（仓库根目录）：退出码 `0`（Biome 检查 799 个文件 0 错误/0 警告、无自动改写，`tsgo --noEmit`、`check:browser-smoke` 与 `packages/web-ui` 73 + 3 文件全部通过）。
+2. `cd packages/lightclaw && TMPDIR=/private/tmp npx tsx ../../node_modules/vitest/dist/cli.js --run test/platform-preflight.test.ts test/product-scope.test.ts test/packaging.test.ts`：退出码 `0`，`Test Files 3 passed (3)`、`Tests 31 passed (31)`（验证去掉 `rtk proxy` 与取消跟踪快照目录后，预检脚本与本地源发布边界测试全绿）。
+3. 相对链接与格式自检脚本（核对 `README.md` 与 `troubleshooting-deep-dive.zh-CN.md`）：退出码 `0`，`Checked markdown links; broken count = 0`，且两份提交文档内无本机绝对路径链接。
+
+实际边界：
+- 所有改动仅保存在本地 `codex/memory-retrieval` 与本地展示分支 `release/lightclaw-v2`，未向任何远端执行 `git push` 或合并至 `main`（避免触发 `.github/workflows/deploy.yml` 线上自动部署）。
+- 案例 1 与案例 2 数据引用既有 Docker Compose + `grafana/k6` `mock/faux` 压测实录；本次收尾未修改运行时代码，亦未在真实 MySQL 8 容器执行 `004_async_runs.sql` 在线 DDL。

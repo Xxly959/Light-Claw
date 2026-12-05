@@ -1,14 +1,15 @@
 # LightClaw
 
-**面向受控工具执行、分层记忆闭环与可验证交付的自托管 Agent 系统（飞书 / Slack）**
+**面向受控工具执行、分层记忆闭环与多实例 HTTP/SSE 服务化的自托管 Agent 系统（飞书 / Slack / HTTP API）**
 
-[English](packages/lightclaw/README.md) · [中文使用指南](packages/lightclaw/README.zh-CN.md) · [架构设计](packages/lightclaw/docs/architecture.zh-CN.md) · [目标与验收](packages/lightclaw/docs/goals.zh-CN.md) · [长期记忆评测报告](eval/report.md) · [源码学习路线](packages/lightclaw/docs/learning-path.zh-CN.md)
+[English](packages/lightclaw/README.md) · [中文使用指南](packages/lightclaw/README.zh-CN.md) · [架构设计](packages/lightclaw/docs/architecture.zh-CN.md) · [后端工程基建](packages/lightclaw/docs/backend-architecture.zh-CN.md) · [k6 压测报告](packages/lightclaw/docs/benchmark-loadtest.zh-CN.md) · [5 个踩坑精讲](packages/lightclaw/docs/troubleshooting-deep-dive.zh-CN.md) · [长期记忆评测报告](eval/report.md) · [源码学习路线](packages/lightclaw/docs/learning-path.zh-CN.md)
 
-> 在飞书 / Slack 里给 Agent 派长期任务：它在 Docker 沙箱里调用文件和 Shell 工具，宣称完成前必须通过代码验收或创建者确认；记忆按预算分层，崩溃后不会盲目重放有副作用的任务。
+> 在飞书 / Slack / HTTP API 中交付任务与长期目标：Agent 在非 root、无网络 Docker 沙箱里调用文件与 Shell 工具，宣称完成前必须通过确定性代码验收或创建者确认；同时提供 MySQL 8 / Redis 分布式锁 / 异步 `202` 长任务与 SSE `Last-Event-ID` 断线续传的后端基础设施。
 
 - **可验证完成**：`goal_complete` 后由确定性代码校验产物哈希 / 验收命令，模型无法改写自身目标状态。
 - **分层记忆实测**：自建 116 题合成集、单模型（DeepSeek Flash）正式评测 3,480 项，准确率与全量注入持平（90.69% vs 90.86%），单项成本中位数降低 43.6%。
 - **安全执行**：工具能力表 + 参数绑定的一次性审批票据 + 无网络、无特权的频道级容器。
+- **HTTP/SSE 多实例服务化**：MySQL 8 / SQLite WAL 双驱动仓储、Redis Lua 分布式锁 + `fencing_token` 库内校验、`Idempotency-Key` 跨格式重放、异步 Runs + SSE `Last-Event-ID` 续传；同机 `nginx + 2× app` `grafana/k6` 实测 200 路并发 SSE 长连接 0% 失败、全局共享限流精确收敛 `329` 次。
 
 <!-- 待补充脱敏后的飞书实机截图（/goal 运行卡与确认完成按钮）时，可放置于 packages/lightclaw/docs/images/feishu-goal.png 并替换或补充下方过渡图 -->
 ![分层记忆正式评测成本-准确率帕累托前沿（M1 deepseek-flash，合成集）](eval/figures/81898cfb588e-cost-accuracy-pareto.png)
@@ -151,7 +152,7 @@ lightclaw-data/
 
 ## 架构与任务执行流
 
-LightClaw 是一个基于 TypeScript 构建的自托管单实例 Agent 运行时。你在飞书或 Slack 中交付任务与长期目标，系统遵循**“概率模型负责推理决策与工具提议，确定性代码负责状态推进、安全边界、崩溃幂等恢复与结果验收”**的设计原则，通过受控沙箱调用文件与 Shell 工具，在模型宣称完成前强制核验真实产物或等待创建者确认。
+LightClaw 是一个基于 TypeScript 构建的自托管 Agent 运行时与多实例 HTTP/SSE 后端服务：支持飞书 / Slack 长连接接入与 `LIGHTCLAW_TRANSPORT=http` 多实例水平扩展（Nginx + Redis + MySQL 8），遵循**“概率模型负责推理决策与工具提议，确定性代码负责状态推进、安全边界、崩溃幂等恢复与结果验收”**的设计原则，通过受控沙箱调用文件与 Shell 工具，在模型宣称完成前强制核验真实产物或等待创建者确认。
 
 ```mermaid
 flowchart LR
@@ -180,7 +181,7 @@ flowchart LR
 | **主备模型路由与缓存感知 FinOps** | 供应商限流/5xx 中断任务、高缓存命中多轮任务误触发 Token 计数熔断、零费率自定义网关缺失用量观测 | `ModelRouter` 仅在首字节可动作输出前透明切换备用模型并维护冷却窗口；支持按模型覆盖自定义单价与错峰倍率（`LIGHTCLAW_MODEL_PRICING_JSON`），引入缓存读折算权重（`LIGHTCLAW_CACHE_READ_TOKEN_WEIGHT`），打通单次运行（`LIGHTCLAW_RUN_MAX_COST`）与跨周期目标累计（`GoalState.usage` / `LIGHTCLAW_GOAL_MAX_COST`）双层金额熔断，落地脱敏双层工具审计与 OTLP/JSON 追踪 Span |
 | **飞书 Card 2.0 与执行前 `/prompt` 门禁** | 飞书单条纯文本 20 次编辑上限、Slack 格式泄漏、模糊任务在消耗高昂多轮预算前缺少受控消歧 | 抽象 `ChatTransport` 适配飞书长连接与 Slack Socket Mode；飞书端基于 `800 ms` 节流合并的 `im.v1.message.patch` 输出 Card JSON 2.0（含语义色表头、Markdown 回复、`collapsible_panel` 工具轨迹及带身份鉴权与幂等去重的停止、审批、目标确认/暂停/恢复/取消按钮）；提供主会话隔离的 `/prompt` 执行前预览门禁，经路径/代码/数字字面量硬校验（`validateProtectedLiterals`）与独立无工具约束复核（`REVIEW_SYSTEM`）拦截越权扩写 |
 
-LightClaw 以 [pi-mono](https://github.com/badlogic/pi-mono) 的 `packages/mom`（约 4.5k 行的 Slack bot）为起点改名演进，复用其模型协议、ReAct 循环与会话压缩（`packages/ai`、`packages/agent`、`packages/coding-agent`）。在此基础上于 [`packages/lightclaw`](packages/lightclaw) 与 [`eval/`](eval/report.md) 新增的部分包括：飞书 Card 2.0 接入、GoalStore 与验收器、DurableInbox 崩溃恢复、权限与审批、分层记忆与护栏、成本治理，以及独立可复现的长期记忆评测套件（当前 `packages/lightclaw/src` 约 1.6 万行源码、72 个测试文件，`eval/harness` 约 5 千行代码、8 个测试文件）。
+LightClaw 以 [pi-mono](https://github.com/badlogic/pi-mono) 的 `packages/mom`（约 4.5k 行的 Slack bot）为起点改名演进，复用其模型协议、ReAct 循环与会话压缩（`packages/ai`、`packages/agent`、`packages/coding-agent`）。在此基础上于 [`packages/lightclaw`](packages/lightclaw) 与 [`eval/`](eval/report.md) 新增的部分包括：飞书 Card 2.0 与群聊被动上下文接入、GoalStore 与验收器、DurableInbox 崩溃恢复、权限与审批、分层记忆与护栏、成本治理、HTTP/SSE API 与异步 Runs 断线续传、MySQL 8 / SQLite WAL 双仓储、Redis 分布式锁与限流、`Idempotency-Key` 幂等控制、单/多实例 `grafana/k6` 压测套件，以及独立可复现的长期记忆评测套件（当前 `packages/lightclaw/src` 约 `2.96 万行` 源码、`83` 个测试文件，`eval/harness` 约 `5 千行` 代码、`8` 个测试文件）。
 
 ---
 
@@ -291,7 +292,7 @@ npx tsx packages/lightclaw/src/audit/cli.ts ./lightclaw-data --tool=bash --json
 
 - **入门与架构**：[中文使用指南](packages/lightclaw/README.zh-CN.md) · [English Guide](packages/lightclaw/README.md) · [架构说明](packages/lightclaw/docs/architecture.zh-CN.md) · [源码学习路线](packages/lightclaw/docs/learning-path.zh-CN.md) · [后端工程基建](packages/lightclaw/docs/backend-architecture.zh-CN.md) · [MySQL 8 数据库设计与 EXPLAIN](packages/lightclaw/docs/database-schema.zh-CN.md) · [单/多实例 k6 压测报告](packages/lightclaw/docs/benchmark-loadtest.zh-CN.md)
 - **功能与安全边界**：[长期目标与验收](packages/lightclaw/docs/goals.zh-CN.md) · [沙箱配置](packages/lightclaw/docs/sandbox.zh-CN.md) · [企业化安全加固](packages/lightclaw/docs/enterprise-hardening.zh-CN.md) · [核心能力验证边界](packages/lightclaw/docs/core-capabilities-verified.zh-CN.md) · [MCP 客户端集成](packages/lightclaw/docs/mcp.zh-CN.md)
-- **运维与评测**：[部署与备份恢复](packages/lightclaw/docs/deployment.zh-CN.md) · [崩溃恢复语义](packages/lightclaw/docs/recovery.zh-CN.md) · [资源策略](packages/lightclaw/docs/resources.zh-CN.md) · [故障排查](packages/lightclaw/docs/troubleshooting.zh-CN.md) · [长期记忆正式评测报告](eval/report.md)
+- **运维与评测**：[部署与备份恢复](packages/lightclaw/docs/deployment.zh-CN.md) · [崩溃恢复语义](packages/lightclaw/docs/recovery.zh-CN.md) · [资源策略](packages/lightclaw/docs/resources.zh-CN.md) · [故障排查](packages/lightclaw/docs/troubleshooting.zh-CN.md) · [5 个真实踩坑与架构排查精讲](packages/lightclaw/docs/troubleshooting-deep-dive.zh-CN.md) · [长期记忆正式评测报告](eval/report.md)
 
 ---
 
