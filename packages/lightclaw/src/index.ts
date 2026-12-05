@@ -5,6 +5,32 @@ export { GlobalRunScheduler, type GlobalSchedulerOptions, type SchedulerSnapshot
 export type { LightClawConfig, LightClawFeatures, TransportKind } from "./config.js";
 export { loadConfig } from "./config.js";
 export { featureEnabled } from "./features.js";
+export {
+	type AuthenticatedHttpActor,
+	extractPresentedApiKey,
+	HttpApiKeyAuthenticator,
+	parseHttpApiKeys,
+} from "./http/auth.js";
+export { buildOpenApiDocument, type OpenApiOptions, renderOfflineDocsHtml } from "./http/openapi.js";
+export {
+	type ApiEnvelope,
+	DEFAULT_MAX_JSON_BODY_BYTES,
+	envelopeError,
+	envelopeSuccess,
+	HttpApiError,
+	type HttpErrorCode,
+	type HttpJsonResult,
+	parseJsonBody,
+	resolveRequestId,
+	toErrorResponse,
+} from "./http/protocol.js";
+export {
+	type CreateSessionBody,
+	CreateSessionBodySchema,
+	type SendMessageBody,
+	SendMessageBodySchema,
+	validateSchema,
+} from "./http/schemas.js";
 export type { McpManager } from "./mcp/manager.js";
 export { createMcpManager } from "./mcp/manager.js";
 export type { McpServerConfig, McpServerSnapshot } from "./mcp/types.js";

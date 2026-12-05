@@ -3772,3 +3772,25 @@ LightClaw 原有会话与消息仅存储在通道文件（`context.jsonl` / `log
 
 实际边界：
 - 本步单测验证了真实 SQLite WAL 数据库 CRUD/游标/级联/`EXPLAIN QUERY PLAN` 与注入连接池桩的 `MysqlSessionRepository` 逻辑；真实 `mysql:8.4` 容器 `EXPLAIN` 与实时建表/CRUD 验证将在子项 4 与子项 5 中实测采集。
+
+
+# 2026-12-05（五）：第一阶段子项 2 — 统一 HTTP 协议信封、错误码、TypeBox 校验、API Key 鉴权与离线 OpenAPI 文档
+
+问题与动机：
+LightClaw 原有 `OpsHttpServer` 仅返回简单 `{ error }`，缺乏统一 REST 信封、`request_id` 追踪、输入 Schema 校验、多用户 API Key 鉴权以及 OpenAPI 文档支持。
+
+核心实现：
+1. **统一信封与错误码**（`packages/lightclaw/src/http/protocol.ts`）：统一成功/错误 JSON 结构（`{ code, message, request_id, data | details }`）与 `X-Request-Id` 响应头，定义 `INVALID_ARGUMENT`、`UNAUTHORIZED`、`SESSION_NOT_FOUND`、`PAYLOAD_TOO_LARGE`、`RATE_LIMITED` 等标准错误码与有界 JSON 解析（默认 256 KiB）。
+2. **多用户 API Key 鉴权**（`packages/lightclaw/src/http/auth.ts`）：支持 `LIGHTCLAW_HTTP_API_KEYS` / `LIGHTCLAW_HTTP_API_KEYS_JSON` 映射 `apiKey -> user_id`，读取 `Authorization: Bearer` 与 `X-API-Key`，对所有注册 key 做固定长度 SHA-256 摘要 + `timingSafeEqual` 全量比较以消除时序侧信道。
+3. **TypeBox 运行时校验与离线 OpenAPI `/docs`**（`packages/lightclaw/src/http/schemas.ts`、`openapi.ts`）：复用依赖中的 `typebox/compile` 缓存校验请求体与路径/游标参数；基于同一份 Schema 生成 `OpenAPI 3.1.0` `/openapi.json`，并提供零外部 CDN 依赖的离线自包含 `/docs` 页面。
+
+影响文件：
+- 新增：`packages/lightclaw/src/http/protocol.ts`、`packages/lightclaw/src/http/auth.ts`、`packages/lightclaw/src/http/schemas.ts`、`packages/lightclaw/src/http/openapi.ts`、`packages/lightclaw/test/http-protocol-auth.test.ts`
+- 修改：`packages/lightclaw/src/index.ts`、`packages/lightclaw/CHANGELOG.md`、`docs/engineering-change-log.zh-CN.md`
+
+验证命令与观测结果：
+1. `npm run check`（仓库根目录）：退出码 `0`（Biome 检查 791 个文件无错误/无警告，`tsgo --noEmit`、`check:browser-smoke`、`packages/web-ui` 检查全部通过）。
+2. `cd packages/lightclaw && TMPDIR=/private/tmp npx tsx ../../node_modules/vitest/dist/cli.js --run test/http-protocol-auth.test.ts`：退出码 `0`，`Test Files 1 passed (1)`，`Tests 4 passed (4)`。
+
+实际边界：
+- 本步完成协议、鉴权、Schema 校验与文档生成器及其单元测试；具体 `/api/v1/sessions*` 路由与 SSE 推送将在子项 3 挂载到 `OpsHttpServer`。
