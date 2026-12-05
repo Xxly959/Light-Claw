@@ -1,0 +1,12 @@
+.git
+.env
+node_modules
+**/node_modules
+**/dist
+.DS_Store
+*.docx
+eval
+docs/diagnosis
+docs/experiments
+lightclaw-data
+lightclaw-control

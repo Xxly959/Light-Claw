@@ -1,0 +1,64 @@
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-lightclaw_dev_root}
+      MYSQL_DATABASE: ${LIGHTCLAW_MYSQL_DATABASE:-lightclaw}
+    ports:
+      - "${MYSQL_HOST_PORT:-13306}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile.app
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      LIGHTCLAW_TRANSPORT: http
+      LIGHTCLAW_HTTP_HOST: 0.0.0.0
+      LIGHTCLAW_HTTP_PORT: "8080"
+      LIGHTCLAW_CONTROL_DIR: /var/lib/lightclaw/control
+      LIGHTCLAW_DB_DRIVER: ${LIGHTCLAW_DB_DRIVER:-mysql}
+      LIGHTCLAW_MYSQL_HOST: mysql
+      LIGHTCLAW_MYSQL_PORT: "3306"
+      LIGHTCLAW_MYSQL_USER: ${LIGHTCLAW_MYSQL_USER:-root}
+      LIGHTCLAW_MYSQL_PASSWORD: ${MYSQL_ROOT_PASSWORD:-lightclaw_dev_root}
+      LIGHTCLAW_MYSQL_DATABASE: ${LIGHTCLAW_MYSQL_DATABASE:-lightclaw}
+      LIGHTCLAW_MYSQL_POOL_SIZE: ${LIGHTCLAW_MYSQL_POOL_SIZE:-10}
+      LIGHTCLAW_LLM_MODE: ${LIGHTCLAW_LLM_MODE:-mock}
+      LIGHTCLAW_MODEL_PROVIDER: ${LIGHTCLAW_MODEL_PROVIDER:-deepseek}
+      LIGHTCLAW_MODEL_ID: ${LIGHTCLAW_MODEL_ID:-deepseek-v4-flash}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      LIGHTCLAW_HTTP_API_KEYS: ${LIGHTCLAW_HTTP_API_KEYS:-lc_demo_alice_key:alice,lc_demo_bob_key:bob}
+      LIGHTCLAW_OPS_AUTH_TOKEN: ${LIGHTCLAW_OPS_AUTH_TOKEN:-lc_demo_ops_token}
+    ports:
+      - "${LIGHTCLAW_HTTP_PORT:-8080}:8080"
+    volumes:
+      - lightclaw_workspace:/var/lib/lightclaw/workspace
+      - lightclaw_control:/var/lib/lightclaw/control
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8080/readyz').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 10s
+
+volumes:
+  mysql_data:
+  lightclaw_workspace:
+  lightclaw_control:

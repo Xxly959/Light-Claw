@@ -3845,3 +3845,36 @@ LightClaw 需要支持无飞书/Slack 凭证直接以标准 HTTP/SSE 后端运�
 
 实际边界：
 - MySQL 8.4 `EXPLAIN` 在本地临时 `mysql:8.4` Docker 容器中以 1,000 条样本数据采集，未在百万级压测数据集上做分区表或冷热分离实测。
+
+
+# 2026-12-05（八）：第一阶段子项 5 — `Dockerfile.app`、`docker-compose.yml`（MySQL 8）与端到端 `curl` 实测
+
+问题与动机：
+LightClaw 原有 `packages/lightclaw/Dockerfile` 仅是工具沙箱容器（Alpine `tail -f`），缺乏应用自身的多阶段 monorepo 构建镜像、`app + mysql:8.4` 一键编排与经过实机验证的 HTTP/SSE 启动及 `curl` 文档。
+
+核心实现与踩坑修复：
+1. **多阶段构建 `Dockerfile.app` 与 `.dockerignore`**：
+   - Builder 阶段复制根 `package.json`、`package-lock.json`、`tsconfig.base.json` 及全部 workspace `package.json`，使用 `npm ci --ignore-scripts` 跳过根 `prepare: husky` 对 `.git` 的依赖；按 `tui → ai → agent → coding-agent → lightclaw` 顺序构建并通过 `npm prune --omit=dev --ignore-scripts` 瘦身。
+   - Runtime 阶段（`node:22-bookworm-slim`）安装控制面 `fcntl.flock` 所需的 `python3` 与 `ca-certificates`，使用非 root 系统用户 `lightclaw`，挂载独立 `/var/lib/lightclaw/workspace` 与 `/var/lib/lightclaw/control`，附带 `/healthz` `HEALTHCHECK`。
+2. **`docker-compose.yml`（`app + mysql:8.4`）与环境模板**（`.env.example`、`packages/lightclaw/config.env.example`）：
+   - 编排 `mysql:8.4`（`utf8mb4_0900_ai_ci` + `mysqladmin ping` healthcheck）与 `app`（`LIGHTCLAW_TRANSPORT=http` + `LIGHTCLAW_DB_DRIVER=mysql` + 默认 `LIGHTCLAW_LLM_MODE=mock`），第一阶段不含 Redis。
+3. **文档更新**（`README.md`、`packages/lightclaw/CHANGELOG.md`、`docs/engineering-change-log.zh-CN.md`）：在 `Dockerfile.app` 构建与 `curl` 全链路通过后补充可一键复现的 Docker 启动与 `curl` 示例。
+
+影响文件：
+- 新增：`.dockerignore`、`Dockerfile.app`、`docker-compose.yml`、`.env.example`
+- 修改：`packages/lightclaw/config.env.example`、`README.md`、`packages/lightclaw/CHANGELOG.md`、`docs/engineering-change-log.zh-CN.md`
+
+验证命令与实测结果：
+1. `docker compose up -d --build`：镜像 `light-claw-app`（`75.9s`）构建成功，`light-claw-mysql-1` 与 `light-claw-app-1` 均进入 `healthy` 状态。
+2. 完整 `curl` 流程实测（`http://127.0.0.1:8080`，`NO_PROXY=127.0.0.1`）：
+   - `GET /healthz` → `200`；`GET /readyz` → `200`（`db: {"driver":"mysql","ok":true,"detail":{"connectionLimit":10}}`）。
+   - `GET /openapi.json`（OpenAPI `3.1.0`）与 `GET /docs`（`200 text/html`）均正常。
+   - 未鉴权 `GET /api/v1/sessions` → `401 UNAUTHORIZED`。
+   - Alice `POST /api/v1/sessions` → `201 Created`；`POST /api/v1/sessions/:id/messages`（`stream: true`）→ 真实 SSE 帧序列 `event: start`（`seq=1`）→ 8 帧 `event: delta` → `event: done`（`seq=2`, `input_tokens=3521`, `output_tokens=10`, `cost_usd=0.000354`）。
+   - Bob 访问同一会话 → `404 SESSION_NOT_FOUND`。
+   - `docker compose restart app` 后重新就绪：`GET /messages` 仍返回 MySQL 8 中的 `seq=1,2`；第 2 轮请求返回 `[faux turn=2] confirm context continuity`（`seq=4`），证明 MySQL 8 与持久化卷中的 `http-<id>/context.jsonl` 均在容器重启后连续恢复。
+   - `DELETE /api/v1/sessions/:id` → `{"deleted":true}`，再查返回 `404 SESSION_NOT_FOUND`；结束后已执行 `docker compose down -v` 清理测试容器与卷。
+3. `npm run check`（仓库根目录，793 个文件）退出码 `0`；定向 Vitest 回归（`test/sqlite-store.test.ts`、`test/session-storage.test.ts`、`test/http-protocol-auth.test.ts`、`test/http-session-api.test.ts`、`test/ops-server.test.ts`、`test/config.test.ts`、`test/mcp-policy-integration.test.ts`）`Test Files 7 passed (7)`、`Tests 48 passed (48)`。
+
+实际边界：
+- 本步 Compose 验证在本地 Docker Desktop + `LIGHTCLAW_LLM_MODE=mock`（`@mariozechner/pi-ai` faux provider）下完成，未发起真实云端大模型 API 请求，亦未启用 Redis（留待第二阶段）。
