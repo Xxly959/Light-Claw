@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
@@ -5,6 +6,21 @@ import type { AuditRecord } from "../audit/query.js";
 import type { InboxRecord, InboxStatus } from "../durable-inbox.js";
 import { physicalPath } from "../goals/control.js";
 import type { PolicyDecision } from "../policy/decide.js";
+import {
+	type AppendMessageInput,
+	type CreateSessionInput,
+	type CursorPage,
+	decodeMessageCursor,
+	decodeSessionCursor,
+	encodeMessageCursor,
+	encodeSessionCursor,
+	type MessageRecord,
+	type MessageRole,
+	normalizePageLimit,
+	type SessionRecord,
+	type SessionRepository,
+	type SessionRepositoryHealth,
+} from "./session-repository.js";
 
 export interface StoredToolAuditInput {
 	ts?: string;
@@ -243,6 +259,42 @@ CREATE TRIGGER IF NOT EXISTS trg_archive_chunks_au AFTER UPDATE ON archive_chunk
 	INSERT INTO archive_chunks_fts (archive_chunks_fts, rowid, tokens, body) VALUES ('delete', old.id, old.tokens, old.body);
 	INSERT INTO archive_chunks_fts (rowid, tokens, body) VALUES (new.id, new.tokens, new.body);
 END;
+`,
+	},
+	{
+		version: 2,
+		sql: `
+CREATE TABLE IF NOT EXISTS sessions (
+	id TEXT PRIMARY KEY,
+	user_id TEXT NOT NULL,
+	title TEXT NOT NULL DEFAULT '',
+	model_provider TEXT NOT NULL DEFAULT '',
+	model_id TEXT NOT NULL DEFAULT '',
+	message_count INTEGER NOT NULL DEFAULT 0,
+	total_input_tokens INTEGER NOT NULL DEFAULT 0,
+	total_output_tokens INTEGER NOT NULL DEFAULT 0,
+	total_cost_usd REAL NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user_updated ON sessions (user_id, updated_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS messages (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+	user_id TEXT NOT NULL,
+	seq INTEGER NOT NULL,
+	role TEXT NOT NULL,
+	content TEXT NOT NULL,
+	request_id TEXT,
+	model_id TEXT,
+	input_tokens INTEGER NOT NULL DEFAULT 0,
+	output_tokens INTEGER NOT NULL DEFAULT 0,
+	cost_usd REAL NOT NULL DEFAULT 0,
+	stop_reason TEXT,
+	created_at TEXT NOT NULL,
+	UNIQUE (session_id, seq)
+);
 `,
 	},
 ];
@@ -790,6 +842,280 @@ export class SqliteControlStore {
 		}));
 	}
 
+	private mapSessionRow(row: Record<string, unknown>): SessionRecord {
+		return {
+			id: asString(row.id),
+			userId: asString(row.user_id),
+			title: asString(row.title),
+			modelProvider: asString(row.model_provider),
+			modelId: asString(row.model_id),
+			messageCount: asNumber(row.message_count),
+			totalInputTokens: asNumber(row.total_input_tokens),
+			totalOutputTokens: asNumber(row.total_output_tokens),
+			totalCostUsd: Number(asNumber(row.total_cost_usd).toFixed(6)),
+			createdAt: asString(row.created_at),
+			updatedAt: asString(row.updated_at),
+		};
+	}
+
+	private mapMessageRow(row: Record<string, unknown>): MessageRecord {
+		const roleRaw = asString(row.role);
+		const role: MessageRole =
+			roleRaw === "user" || roleRaw === "assistant" || roleRaw === "system" || roleRaw === "tool"
+				? roleRaw
+				: "assistant";
+		return {
+			id: asNumber(row.id),
+			sessionId: asString(row.session_id),
+			userId: asString(row.user_id),
+			seq: asNumber(row.seq),
+			role,
+			content: asString(row.content),
+			...(asOptionalString(row.request_id) ? { requestId: asOptionalString(row.request_id) } : {}),
+			...(asOptionalString(row.model_id) ? { modelId: asOptionalString(row.model_id) } : {}),
+			inputTokens: asNumber(row.input_tokens),
+			outputTokens: asNumber(row.output_tokens),
+			costUsd: Number(asNumber(row.cost_usd).toFixed(6)),
+			...(asOptionalString(row.stop_reason) ? { stopReason: asOptionalString(row.stop_reason) } : {}),
+			createdAt: asString(row.created_at),
+		};
+	}
+
+	createSession(input: CreateSessionInput): SessionRecord {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		const id = input.id?.trim() || randomUUID();
+		const now = new Date().toISOString();
+		const title = (input.title ?? "").trim().slice(0, 255);
+		const modelProvider = (input.modelProvider ?? "").trim().slice(0, 64);
+		const modelId = (input.modelId ?? "").trim().slice(0, 128);
+		this.db
+			.prepare(
+				`INSERT INTO sessions (
+					id, user_id, title, model_provider, model_id,
+					message_count, total_input_tokens, total_output_tokens, total_cost_usd,
+					created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)`,
+			)
+			.run(id, input.userId, title, modelProvider, modelId, now, now);
+		return {
+			id,
+			userId: input.userId,
+			title,
+			modelProvider,
+			modelId,
+			messageCount: 0,
+			totalInputTokens: 0,
+			totalOutputTokens: 0,
+			totalCostUsd: 0,
+			createdAt: now,
+			updatedAt: now,
+		};
+	}
+
+	getSessionForUser(sessionId: string, userId: string): SessionRecord | undefined {
+		this.assertOpen();
+		const row = this.db
+			.prepare(
+				`SELECT id, user_id, title, model_provider, model_id,
+					message_count, total_input_tokens, total_output_tokens, total_cost_usd,
+					created_at, updated_at
+				FROM sessions
+				WHERE id = ? AND user_id = ?
+				LIMIT 1`,
+			)
+			.get(sessionId, userId) as Record<string, unknown> | undefined;
+		return row ? this.mapSessionRow(row) : undefined;
+	}
+
+	listSessionsForUser(userId: string, options: { limit?: number; cursor?: string } = {}): CursorPage<SessionRecord> {
+		this.assertOpen();
+		const limit = normalizePageLimit(options.limit, 20, 100);
+		const cursor = options.cursor ? decodeSessionCursor(options.cursor) : undefined;
+		const fetchLimit = limit + 1;
+
+		const rows = cursor
+			? (this.db
+					.prepare(
+						`SELECT id, user_id, title, model_provider, model_id,
+							message_count, total_input_tokens, total_output_tokens, total_cost_usd,
+							created_at, updated_at
+						FROM sessions
+						WHERE user_id = ? AND (updated_at < ? OR (updated_at = ? AND id < ?))
+						ORDER BY updated_at DESC, id DESC
+						LIMIT ?`,
+					)
+					.all(userId, cursor.updatedAt, cursor.updatedAt, cursor.id, fetchLimit) as Array<
+					Record<string, unknown>
+				>)
+			: (this.db
+					.prepare(
+						`SELECT id, user_id, title, model_provider, model_id,
+							message_count, total_input_tokens, total_output_tokens, total_cost_usd,
+							created_at, updated_at
+						FROM sessions
+						WHERE user_id = ?
+						ORDER BY updated_at DESC, id DESC
+						LIMIT ?`,
+					)
+					.all(userId, fetchLimit) as Array<Record<string, unknown>>);
+
+		const mapped = rows.map((row) => this.mapSessionRow(row));
+		const hasMore = mapped.length > limit;
+		const items = hasMore ? mapped.slice(0, limit) : mapped;
+		const last = items[items.length - 1];
+		return {
+			items,
+			hasMore,
+			...(hasMore && last ? { nextCursor: encodeSessionCursor(last) } : {}),
+		};
+	}
+
+	appendSessionMessage(input: AppendMessageInput): MessageRecord | undefined {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		const now = new Date().toISOString();
+		const inputTokens = Math.max(0, Math.trunc(input.inputTokens ?? 0));
+		const outputTokens = Math.max(0, Math.trunc(input.outputTokens ?? 0));
+		const costUsd = Number(Math.max(0, input.costUsd ?? 0).toFixed(6));
+
+		this.db.exec("BEGIN IMMEDIATE;");
+		try {
+			const sessionRow = this.db
+				.prepare("SELECT id, message_count FROM sessions WHERE id = ? AND user_id = ? LIMIT 1")
+				.get(input.sessionId, input.userId) as { id?: string; message_count?: number } | undefined;
+			if (!sessionRow) {
+				this.db.exec("ROLLBACK;");
+				return undefined;
+			}
+			const nextSeq = asNumber(sessionRow.message_count) + 1;
+			const insertResult = this.db
+				.prepare(
+					`INSERT INTO messages (
+						session_id, user_id, seq, role, content,
+						request_id, model_id, input_tokens, output_tokens, cost_usd,
+						stop_reason, created_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				)
+				.run(
+					input.sessionId,
+					input.userId,
+					nextSeq,
+					input.role,
+					input.content,
+					input.requestId ?? null,
+					input.modelId ?? null,
+					inputTokens,
+					outputTokens,
+					costUsd,
+					input.stopReason ?? null,
+					now,
+				);
+
+			this.db
+				.prepare(
+					`UPDATE sessions
+					SET message_count = ?,
+						total_input_tokens = total_input_tokens + ?,
+						total_output_tokens = total_output_tokens + ?,
+						total_cost_usd = total_cost_usd + ?,
+						updated_at = ?
+					WHERE id = ? AND user_id = ?`,
+				)
+				.run(nextSeq, inputTokens, outputTokens, costUsd, now, input.sessionId, input.userId);
+
+			this.db.exec("COMMIT;");
+			return {
+				id: Number(insertResult.lastInsertRowid),
+				sessionId: input.sessionId,
+				userId: input.userId,
+				seq: nextSeq,
+				role: input.role,
+				content: input.content,
+				...(input.requestId ? { requestId: input.requestId } : {}),
+				...(input.modelId ? { modelId: input.modelId } : {}),
+				inputTokens,
+				outputTokens,
+				costUsd,
+				...(input.stopReason ? { stopReason: input.stopReason } : {}),
+				createdAt: now,
+			};
+		} catch (error) {
+			try {
+				this.db.exec("ROLLBACK;");
+			} catch {}
+			throw error;
+		}
+	}
+
+	listSessionMessagesForUser(
+		sessionId: string,
+		userId: string,
+		options: { limit?: number; cursor?: string } = {},
+	): CursorPage<MessageRecord> | undefined {
+		this.assertOpen();
+		const limit = normalizePageLimit(options.limit, 50, 200);
+		const cursor = options.cursor ? decodeMessageCursor(options.cursor) : undefined;
+		const session = this.getSessionForUser(sessionId, userId);
+		if (!session) return undefined;
+
+		const fetchLimit = limit + 1;
+		const rows = cursor
+			? (this.db
+					.prepare(
+						`SELECT id, session_id, user_id, seq, role, content,
+							request_id, model_id, input_tokens, output_tokens, cost_usd,
+							stop_reason, created_at
+						FROM messages
+						WHERE session_id = ? AND seq > ?
+						ORDER BY seq ASC
+						LIMIT ?`,
+					)
+					.all(sessionId, cursor.seq, fetchLimit) as Array<Record<string, unknown>>)
+			: (this.db
+					.prepare(
+						`SELECT id, session_id, user_id, seq, role, content,
+							request_id, model_id, input_tokens, output_tokens, cost_usd,
+							stop_reason, created_at
+						FROM messages
+						WHERE session_id = ?
+						ORDER BY seq ASC
+						LIMIT ?`,
+					)
+					.all(sessionId, fetchLimit) as Array<Record<string, unknown>>);
+
+		const mapped = rows.map((row) => this.mapMessageRow(row));
+		const hasMore = mapped.length > limit;
+		const items = hasMore ? mapped.slice(0, limit) : mapped;
+		const last = items[items.length - 1];
+		return {
+			items,
+			hasMore,
+			...(hasMore && last ? { nextCursor: encodeMessageCursor(last) } : {}),
+		};
+	}
+
+	deleteSessionForUser(sessionId: string, userId: string): boolean {
+		this.assertOpen();
+		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
+		const result = this.db.prepare("DELETE FROM sessions WHERE id = ? AND user_id = ?").run(sessionId, userId);
+		return result.changes === 1;
+	}
+
+	explainQueryPlan(sql: string, ...params: SQLInputValue[]): Array<{ id: number; parent: number; detail: string }> {
+		this.assertOpen();
+		const rows = this.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<Record<string, unknown>>;
+		return rows.map((row) => ({
+			id: asNumber(row.id),
+			parent: asNumber(row.parent),
+			detail: asString(row.detail),
+		}));
+	}
+
+	get isClosed(): boolean {
+		return this.closed;
+	}
+
 	stats(): SqliteStoreStats {
 		this.assertOpen();
 		const versionRow = this.db
@@ -818,5 +1144,75 @@ export class SqliteControlStore {
 		if (this.closed) return;
 		this.closed = true;
 		this.db.close();
+	}
+}
+
+export class SqliteSessionRepository implements SessionRepository {
+	readonly driver = "sqlite" as const;
+
+	constructor(
+		private readonly store: SqliteControlStore,
+		private readonly ownsStore = false,
+	) {}
+
+	async init(): Promise<void> {
+		this.store.stats();
+	}
+
+	async createSession(input: CreateSessionInput): Promise<SessionRecord> {
+		return this.store.createSession(input);
+	}
+
+	async getSessionForUser(sessionId: string, userId: string): Promise<SessionRecord | undefined> {
+		return this.store.getSessionForUser(sessionId, userId);
+	}
+
+	async listSessionsForUser(
+		userId: string,
+		options?: { limit?: number; cursor?: string },
+	): Promise<CursorPage<SessionRecord>> {
+		return this.store.listSessionsForUser(userId, options);
+	}
+
+	async appendMessage(input: AppendMessageInput): Promise<MessageRecord | undefined> {
+		return this.store.appendSessionMessage(input);
+	}
+
+	async listMessagesForUser(
+		sessionId: string,
+		userId: string,
+		options?: { limit?: number; cursor?: string },
+	): Promise<CursorPage<MessageRecord> | undefined> {
+		return this.store.listSessionMessagesForUser(sessionId, userId, options);
+	}
+
+	async deleteSessionForUser(sessionId: string, userId: string): Promise<boolean> {
+		return this.store.deleteSessionForUser(sessionId, userId);
+	}
+
+	async healthCheck(): Promise<SessionRepositoryHealth> {
+		if (this.store.isClosed) {
+			return { driver: "sqlite", ok: false, detail: { reason: "closed" } };
+		}
+		try {
+			const stats = this.store.stats();
+			return {
+				driver: "sqlite",
+				ok: true,
+				detail: { schemaVersion: stats.schemaVersion, journalMode: stats.journalMode },
+			};
+		} catch (error) {
+			return {
+				driver: "sqlite",
+				ok: false,
+				detail: { error: error instanceof Error ? error.message : String(error) },
+			};
+		}
+	}
+
+	async close(): Promise<void> {
+		if (this.ownsStore) {
+			this.store.close();
+		}
 	}
 }

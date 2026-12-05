@@ -3748,3 +3748,27 @@ Stage 1 修复提升了 QA 侧多词检索命中率与“搜而不读”护栏�
 
 实际边界：
 - 模型响应使用本地 `faux` provider（零付费 Token），飞书传输使用本地内存桩与真实 `createRuntimeChatContext` 卡片回调链路，MCP Server 为本地 `stdio` 子进程与 `127.0.0.1` HTTP 服务，不代表真实外部云端模型、真实飞书长连接或第三方外部 MCP 服务。
+
+
+# 2026-12-05（四）：第一阶段子项 1 — SessionRepository、SQLite v2 会话表与 MySQL 8 连接池/迁移
+
+问题与动机：
+LightClaw 原有会话与消息仅存储在通道文件（`context.jsonl` / `log.jsonl`），缺少结构化会话/消息持久化、连接池与面向 MySQL 8 的索引/事务控制，无法支撑多用户 HTTP 会话服务与后端化改造。
+
+核心实现：
+1. **统一异步存储接口**（`packages/lightclaw/src/storage/session-repository.ts` + `factory.ts`）：定义 `SessionRepository` 契约，支持按 `LIGHTCLAW_DB_DRIVER=sqlite|mysql` 切换；统一采用 base64url Keyset 游标分页（`encodeSessionCursor` / `encodeMessageCursor`），不暴露 `OFFSET`。
+2. **SQLite v2 迁移与仓储**（`packages/lightclaw/src/storage/sqlite-store.ts`）：在 `MIGRATIONS` 新增 v2 建表迁移（`sessions` + `messages` + `idx_sessions_user_updated`），复用已有 `PRAGMA foreign_keys = ON` 与 `BEGIN IMMEDIATE` 事务保证同会话消息序号原子递增与 `ON DELETE CASCADE`。
+3. **MySQL 8 `mysql2` 连接池与 SQL 迁移**（`packages/lightclaw/migrations/mysql/001_sessions_messages.sql` + `src/storage/mysql-store.ts`）：
+   - `sessions`（`id CHAR(36) PK`，`idx_sessions_user_updated (user_id, updated_at DESC, id DESC)`）与 `messages`（`BIGINT UNSIGNED AUTO_INCREMENT PK`，`uk_messages_session_seq (session_id, seq)`，`fk_messages_session ON DELETE CASCADE`）；归属校验走 `sessions` 表，未在 `messages` 建冗余索引；去掉 `version` 字段，只保留 `InnoDB` 事务内 `SELECT ... FOR UPDATE` + `seq = message_count + 1` 行锁序列化追加写。
+   - 内置 `schema_migrations` SHA-256 校验和幂等迁移执行器；`mysql2/promise` `createPool` 配置连接上限、排队上限与 keep-alive。
+
+影响文件：
+- 新增：`packages/lightclaw/migrations/mysql/001_sessions_messages.sql`、`packages/lightclaw/src/storage/session-repository.ts`、`packages/lightclaw/src/storage/mysql-store.ts`、`packages/lightclaw/src/storage/factory.ts`、`packages/lightclaw/test/session-storage.test.ts`
+- 修改：`packages/lightclaw/src/storage/sqlite-store.ts`、`packages/lightclaw/src/index.ts`、`packages/lightclaw/package.json`、`package-lock.json`、`packages/lightclaw/test/sqlite-store.test.ts`、`packages/lightclaw/CHANGELOG.md`、`docs/engineering-change-log.zh-CN.md`
+
+验证命令与观测结果：
+1. `npm run check`（仓库根目录）：退出码 `0`（Biome 检查 786 个文件无错误/无警告，`tsgo --noEmit`、`check:browser-smoke`、`packages/web-ui` 检查全部通过）。
+2. `cd packages/lightclaw && TMPDIR=/private/tmp npx tsx ../../node_modules/vitest/dist/cli.js --run test/sqlite-store.test.ts test/session-storage.test.ts`：退出码 `0`，`Test Files 2 passed (2)`，`Tests 10 passed (10)`。
+
+实际边界：
+- 本步单测验证了真实 SQLite WAL 数据库 CRUD/游标/级联/`EXPLAIN QUERY PLAN` 与注入连接池桩的 `MysqlSessionRepository` 逻辑；真实 `mysql:8.4` 容器 `EXPLAIN` 与实时建表/CRUD 验证将在子项 4 与子项 5 中实测采集。
