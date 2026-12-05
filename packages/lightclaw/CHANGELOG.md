@@ -25,6 +25,7 @@
 
 ### Added
 
+- Add `docs/database-schema.zh-CN.md` (ER diagram, two-store boundaries, InnoDB locking/MVCC notes, HTTP multi-user tool risk disclosure, and captured MySQL 8.4 / SQLite `EXPLAIN` plans) and `scripts/verify-db-explain.mjs`.
 - Mount HTTP session CRUD (`/api/v1/sessions`), SSE streaming (`POST /api/v1/sessions/:id/messages`), `/openapi.json`, and `/docs` on `OpsHttpServer` (`src/ops/server.ts`, `src/http/session-service.ts`) with `LIGHTCLAW_TRANSPORT=http`, `LIGHTCLAW_DB_DRIVER=sqlite|mysql`, `@mariozechner/pi-ai` faux `LIGHTCLAW_LLM_MODE=mock`, and default `untrusted` HTTP tool trust enforcement.
 - Add HTTP protocol envelope and error codes (`src/http/protocol.ts`), multi-user `timingSafeEqual` API key authentication (`src/http/auth.ts`), TypeBox request/response schemas and validator (`src/http/schemas.ts`), and zero-CDN OpenAPI 3.1.0 `/openapi.json` + `/docs` generator (`src/http/openapi.ts`).
 - Add `SessionRepository` storage abstraction (`src/storage/session-repository.ts`, `factory.ts`), SQLite schema v2 `sessions`/`messages` tables with cursor pagination and `EXPLAIN QUERY PLAN` helper (`src/storage/sqlite-store.ts`), and MySQL 8 `mysql2/promise` pool adapter + SHA-256 checksummed migrations (`src/storage/mysql-store.ts`, `migrations/mysql/001_sessions_messages.sql`).

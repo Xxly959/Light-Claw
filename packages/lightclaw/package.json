@@ -20,6 +20,7 @@
 		"scripts/acceptance-plan.mjs",
 		"scripts/bench-backend.mjs",
 		"scripts/simulate-e2e.mjs",
+		"scripts/verify-db-explain.mjs",
 		"scripts/state-backup.py",
 		"docs/deployment.zh-CN.md",
 		"CHANGELOG.md",
@@ -34,6 +35,7 @@
 		"docs/goals.zh-CN.md",
 		"docs/mcp.zh-CN.md",
 		"docs/backend-architecture.zh-CN.md",
+		"docs/database-schema.zh-CN.md",
 		"migrations"
 	],
 	"scripts": {

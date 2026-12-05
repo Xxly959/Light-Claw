@@ -3821,3 +3821,27 @@ LightClaw 需要支持无飞书/Slack 凭证直接以标准 HTTP/SSE 后端运�
 
 实际边界：
 - 本步单测基于 SQLite 模式与 `@mariozechner/pi-ai` faux provider 验证了双存储重启恢复、游标分页、401/404 隔离、真实 TCP SSE 流与 `untrusted` 工具拦截；真实 MySQL 8 连接与 `EXPLAIN` 验证将在子项 4 执行。
+
+
+# 2026-12-05（七）：第一阶段子项 4 — 数据库表结构文档、ER 图与 MySQL 8.4 真实 EXPLAIN 实测
+
+问题与动机：
+需要通过可复现脚本在真实 MySQL 8.4 与 SQLite 上验证 `sessions` / `messages` 的索引命中、游标分页与外键级联删除，并沉淀完整的 Schema、事务/MVCC 与安全边界文档。
+
+核心实现：
+1. **自动化 EXPLAIN 验证脚本**（`packages/lightclaw/scripts/verify-db-explain.mjs`）：支持 `--driver=sqlite|mysql`，自动建表、写入 5 用户 / 100 会话 / 1,000 消息样本并执行 `ANALYZE TABLE sessions, messages`，验证跨用户隔离、游标分页与级联删除后采集 4 条核心查询的 `EXPLAIN` 与 `EXPLAIN FORMAT=TREE`。
+2. **数据库与双存储架构文档**（`packages/lightclaw/docs/database-schema.zh-CN.md`）：绘制 Mermaid `erDiagram`，阐述 `context.jsonl` 与 SQL 表分工、删除清理链路、InnoDB `REPEATABLE READ` + `FOR UPDATE` + MVCC 并发控制，以及 HTTP 模式默认 `untrusted` 工具安全边界与多用户风险说明。
+
+影响文件：
+- 新增：`packages/lightclaw/docs/database-schema.zh-CN.md`、`packages/lightclaw/scripts/verify-db-explain.mjs`
+- 修改：`packages/lightclaw/package.json`、`packages/lightclaw/CHANGELOG.md`、`docs/engineering-change-log.zh-CN.md`
+
+验证命令与观测结果：
+1. 真实 MySQL 8.4.13 实测（`mysql:8.4` Docker 容器，`verify-db-explain.mjs --driver=mysql`，退出码 `0`）：
+   - `crudAndCascadeVerified: true`（真实建表、跨用户 404/隔离、游标分页与 `ON DELETE CASCADE` 通过）。
+   - Q1 走 `idx_sessions_user_updated`（`type=ref`, `Extra=null`，无 `Using filesort`）；Q2 走 `idx_sessions_user_updated`（`type=range`, `Using index condition`）；Q3 走 `PRIMARY`（`type=const`）；Q4 走 `uk_messages_session_seq`（`type=range`, `Using index condition`）。
+2. SQLite 实测（`verify-db-explain.mjs --driver=sqlite`，退出码 `0`）：4 条核心查询均命中对应索引（`SEARCH ... USING INDEX ...`），零全表扫描。
+3. `npm run check`（仓库根目录）：退出码 `0`（Biome 检查 793 个文件零报错零警告，`tsgo --noEmit`、`check:browser-smoke` 与 `packages/web-ui` 检查全部通过）。
+
+实际边界：
+- MySQL 8.4 `EXPLAIN` 在本地临时 `mysql:8.4` Docker 容器中以 1,000 条样本数据采集，未在百万级压测数据集上做分区表或冷热分离实测。
