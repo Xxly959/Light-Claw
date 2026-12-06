@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, Model } from "@mariozechner/pi-ai";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveAuditDirectory } from "../src/audit/storage.js";
 import {
 	appendToolAuditEvent,
@@ -112,6 +112,27 @@ describe("链路追踪", () => {
 		expect(toolSpan.traceId).toBe(runSpan.traceId);
 		expect(toolSpan.attributes.duration_ms).toBe(5);
 	});
+
+	it("OTLP 远程导出携带超时 AbortSignal", () => {
+		const root = tempRoot();
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 200 }));
+		try {
+			const recorder = new SpanRecorder({
+				workspaceDir: root,
+				endpoint: "http://127.0.0.1:4318/v1/traces",
+				exportTimeoutMs: 2500,
+			});
+			const run = recorder.begin("run");
+			recorder.end(run, { code: "OK" });
+			recorder.flush();
+
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+			const [, init] = fetchSpy.mock.calls[0]!;
+			expect(init?.signal).toBeInstanceOf(AbortSignal);
+		} finally {
+			fetchSpy.mockRestore();
+		}
+	});
 });
 
 describe("模型主备", () => {
@@ -137,6 +158,8 @@ describe("模型主备", () => {
 	it("成功调用清空失败计数", () => {
 		const router = new ModelRouter({ primary, fallbacks: [backup], failureThreshold: 2 });
 		expect(isRetryableModelError("fetch failed: ECONNRESET")).toBe(true);
+		expect(isRetryableModelError("Connection error.")).toBe(true);
+		expect(isRetryableModelError("socket hang up")).toBe(true);
 		router.recordError(new Error("timeout"));
 		router.recordSuccess();
 		expect(router.degraded).toBe(false);

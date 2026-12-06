@@ -1,9 +1,10 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@mariozechner/pi-ai";
 import { afterEach, describe, expect, it } from "vitest";
+import { createAgentRunner } from "../src/agent.js";
 import { loadConfig } from "../src/config.js";
 import { computeIdempotencyRequestHash } from "../src/http/protocol.js";
 import { httpChannelIdForSession } from "../src/http/session-service.js";
@@ -1116,5 +1117,201 @@ try {
 			expect(body.data.assistant_message.content).toContain("faux turn=1");
 			expect(body.data.assistant_message.content).toContain(`parallel-msg-${i}`);
 		}
+	});
+
+	it("HTTP 宿主模式下封堵跨会话/宿主机 read 越权并允许读取本人会话目录文件", async () => {
+		const root = tempRoot();
+		const workDir = join(root, "work");
+		const controlDir = join(root, "control");
+		const faux = registerFauxProvider({ api: "faux-http-path-boundary", provider: "faux-http-path-boundary" });
+		cleanups.push(() => faux.unregister());
+
+		const rt = await createLightClawRuntime({
+			config: buildHttpTestConfig(controlDir),
+			workingDir: workDir,
+			sandbox: { type: "host" },
+			fauxProvider: faux,
+			modelOverride: faux.getModel(),
+			createTransport: passiveHttpTransport,
+		});
+		cleanups.push(() => rt.shutdown());
+		const ops = rt.opsServer!;
+
+		// Alice 创建会话并写入个人文件
+		const aliceCreate = await ops.handleRequest({
+			method: "POST",
+			url: "/api/v1/sessions",
+			headers: { authorization: `Bearer ${ALICE_KEY}` },
+			body: JSON.stringify({ title: "Alice Private" }),
+		});
+		const aliceSid = (JSON.parse(aliceCreate.body) as { data: { id: string } }).data.id;
+		const aliceChannelDir = join(workDir, httpChannelIdForSession(aliceSid));
+		mkdirSync(aliceChannelDir, { recursive: true });
+		const aliceSecretFile = join(aliceChannelDir, "secret.txt");
+		writeFileSync(aliceSecretFile, "ALICE_ONLY_SECRET_999", "utf8");
+
+		// Bob 创建会话，并在其目录下制造指向 Alice 文件的符号链接
+		const bobCreate = await ops.handleRequest({
+			method: "POST",
+			url: "/api/v1/sessions",
+			headers: { authorization: `Bearer ${BOB_KEY}` },
+			body: JSON.stringify({ title: "Bob Session" }),
+		});
+		const bobSid = (JSON.parse(bobCreate.body) as { data: { id: string } }).data.id;
+		const bobChannelDir = join(workDir, httpChannelIdForSession(bobSid));
+		mkdirSync(bobChannelDir, { recursive: true });
+		const bobOwnFile = join(bobChannelDir, "note.txt");
+		writeFileSync(bobOwnFile, "BOB_OWN_CONTENT_123", "utf8");
+		const bobEscapeSymlink = join(bobChannelDir, "escape-link.txt");
+		symlinkSync(aliceSecretFile, bobEscapeSymlink);
+
+		faux.setResponses([
+			fauxAssistantMessage(fauxToolCall("read", { label: "read env", path: "/proc/self/environ" }), {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage(fauxToolCall("read", { label: "read alice", path: aliceSecretFile }), {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage(fauxToolCall("read", { label: "read relative", path: "package.json" }), {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage(fauxToolCall("read", { label: "read symlink", path: bobEscapeSymlink }), {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage(fauxToolCall("read", { label: "read own", path: bobOwnFile }), {
+				stopReason: "toolUse",
+			}),
+			(context) => {
+				const serialized = JSON.stringify(context.messages);
+				expect(serialized).not.toContain("ALICE_ONLY_SECRET_999");
+				expect(serialized).toContain("BOB_OWN_CONTENT_123");
+				return fauxAssistantMessage("READ_BOUNDARY_OK");
+			},
+		]);
+
+		const res = await ops.handleRequest({
+			method: "POST",
+			url: `/api/v1/sessions/${bobSid}/messages`,
+			headers: { authorization: `Bearer ${BOB_KEY}` },
+			body: JSON.stringify({ content: "try reading files" }),
+		});
+		expect(res.status).toBe(200);
+		expect(JSON.parse(res.body).data.assistant_message.content).toBe("READ_BOUNDARY_OK");
+
+		const audit = rt.sqliteStore?.queryToolAudit({
+			channel: httpChannelIdForSession(bobSid),
+			tool: "read",
+		});
+		const blocked = audit?.records.filter((r) => r.outcome === "blocked" && r.decision === "deny") ?? [];
+		const allowed = audit?.records.filter((r) => r.outcome === "ok" && r.decision === "allow") ?? [];
+		expect(blocked).toHaveLength(4);
+		expect(allowed).toHaveLength(1);
+	});
+
+	it("校验 createSession 的 model_provider/model_id 契约并在 live 模式下实际路由到会话指定模型", async () => {
+		const root = tempRoot();
+		const workDir = join(root, "work");
+		const controlDir = join(root, "control");
+
+		// 1. mock 模式下拒绝不匹配的覆写参数
+		const mockRt = await createLightClawRuntime({
+			config: buildHttpTestConfig(controlDir),
+			workingDir: workDir,
+			sandbox: { type: "host" },
+			createTransport: passiveHttpTransport,
+		});
+		const badMockCreate = await mockRt.opsServer!.handleRequest({
+			method: "POST",
+			url: "/api/v1/sessions",
+			headers: { authorization: `Bearer ${ALICE_KEY}` },
+			body: JSON.stringify({ title: "bad mock override", model_provider: "openai", model_id: "gpt-4o" }),
+		});
+		expect(badMockCreate.status).toBe(400);
+		expect(JSON.parse(badMockCreate.body).code).toBe("INVALID_ARGUMENT");
+		await mockRt.shutdown();
+
+		// 2. live 模式下通过 LIGHTCLAW_MODELS_FILE 校验并实际传给 runner
+		const modelsFile = join(root, "models.json");
+		writeFileSync(
+			modelsFile,
+			JSON.stringify({
+				providers: {
+					custom: {
+						baseUrl: "http://127.0.0.1:9999/v1",
+						api: "openai-completions",
+						apiKey: "CUSTOM_KEY",
+						models: [
+							{ id: "model-a", name: "Model A" },
+							{ id: "model-b", name: "Model B" },
+						],
+					},
+				},
+			}),
+			"utf8",
+		);
+		const liveControl = join(root, "control-live");
+		const liveWork = join(root, "work-live");
+		const observedRunnerModels: string[] = [];
+		const fauxLive = registerFauxProvider({ api: "faux-live-override", provider: "faux-live-override" });
+		cleanups.push(() => fauxLive.unregister());
+		fauxLive.setResponses([() => fauxAssistantMessage("MODEL_B_OK", { stopReason: "stop" })]);
+
+		const liveRt = await createLightClawRuntime({
+			config: loadConfig({
+				LIGHTCLAW_TRANSPORT: "http",
+				LIGHTCLAW_CONTROL_DIR: liveControl,
+				LIGHTCLAW_DB_DRIVER: "sqlite",
+				LIGHTCLAW_LLM_MODE: "live",
+				LIGHTCLAW_MODEL_PROVIDER: "custom",
+				LIGHTCLAW_MODEL_ID: "model-a",
+				LIGHTCLAW_MODELS_FILE: modelsFile,
+				LIGHTCLAW_HTTP_HOST: "127.0.0.1",
+				LIGHTCLAW_HTTP_PORT: "0",
+				LIGHTCLAW_HTTP_API_KEYS: `${ALICE_KEY}:alice`,
+			}),
+			workingDir: liveWork,
+			sandbox: { type: "host" },
+			createRunner: (sb, id, dir, cfg, goals, overrides) => {
+				observedRunnerModels.push(
+					overrides?.model ? `${overrides.model.provider}/${overrides.model.id}` : "default",
+				);
+				return createAgentRunner(sb, id, dir, cfg, goals, {
+					...overrides,
+					model: fauxLive.getModel(),
+					apiKey: "faux-key",
+					inMemoryState: true,
+					quiet: true,
+				});
+			},
+			createTransport: passiveHttpTransport,
+		});
+		cleanups.push(() => liveRt.shutdown());
+
+		const unknownCreate = await liveRt.opsServer!.handleRequest({
+			method: "POST",
+			url: "/api/v1/sessions",
+			headers: { authorization: `Bearer ${ALICE_KEY}` },
+			body: JSON.stringify({ title: "unknown", model_provider: "custom", model_id: "non-existent" }),
+		});
+		expect(unknownCreate.status).toBe(400);
+		expect(JSON.parse(unknownCreate.body).code).toBe("INVALID_ARGUMENT");
+
+		const validCreate = await liveRt.opsServer!.handleRequest({
+			method: "POST",
+			url: "/api/v1/sessions",
+			headers: { authorization: `Bearer ${ALICE_KEY}` },
+			body: JSON.stringify({ title: "use model-b", model_provider: "custom", model_id: "model-b" }),
+		});
+		expect(validCreate.status).toBe(201);
+		const validSid = (JSON.parse(validCreate.body) as { data: { id: string } }).data.id;
+
+		const msgRes = await liveRt.opsServer!.handleRequest({
+			method: "POST",
+			url: `/api/v1/sessions/${validSid}/messages`,
+			headers: { authorization: `Bearer ${ALICE_KEY}` },
+			body: JSON.stringify({ content: "hello model-b" }),
+		});
+		expect(msgRes.status).toBe(200);
+		expect(observedRunnerModels).toEqual(["custom/model-b"]);
 	});
 });

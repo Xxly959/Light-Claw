@@ -1804,16 +1804,27 @@ export class SqliteControlStore {
 		if (this.readOnly) throw new Error("只读 SqliteControlStore 不允许写入");
 		const nowMs = now.getTime();
 		const nowIso = now.toISOString();
-		const rows = this.db
-			.prepare(
-				`SELECT id, lease_expires_at
-				FROM session_runs
-				WHERE status IN ('queued', 'running')
-				ORDER BY created_at ASC`,
-			)
-			.all() as Array<Record<string, unknown>>;
-		const interrupted: SessionRunRecord[] = [];
 		const requireExpired = options.includeUnexpired !== true;
+		const rows = (
+			requireExpired
+				? this.db
+						.prepare(
+							`SELECT id, lease_expires_at
+							FROM session_runs
+							WHERE status IN ('queued', 'running') AND lease_expires_at <= ?
+							ORDER BY lease_expires_at ASC`,
+						)
+						.all(nowIso)
+				: this.db
+						.prepare(
+							`SELECT id, lease_expires_at
+							FROM session_runs
+							WHERE status IN ('queued', 'running')
+							ORDER BY created_at ASC`,
+						)
+						.all()
+		) as Array<Record<string, unknown>>;
+		const interrupted: SessionRunRecord[] = [];
 		for (const row of rows) {
 			const id = asString(row.id);
 			if (!id) continue;

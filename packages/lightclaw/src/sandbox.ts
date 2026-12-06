@@ -349,6 +349,20 @@ class HostExecutor implements Executor {
 	}
 }
 
+const SENSITIVE_HOST_ENV_RE =
+	/^(?:LIGHTCLAW_(?:HTTP_API_KEYS|OPS_AUTH_TOKEN|MYSQL_|REDIS_URL|FEISHU_|SLACK_)|MYSQL_)|(?:^|_)(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|CREDENTIAL|AUTH)(?:$|_)/i;
+
+/** 剥离宿主子进程中的平台/数据库/模型敏感环境变量，保留 PATH 与 TMPDIR 等基础运行环境。 */
+export function sanitizeHostChildEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+	const cleaned: NodeJS.ProcessEnv = {};
+	for (const [key, value] of Object.entries(env)) {
+		if (value === undefined) continue;
+		if (SENSITIVE_HOST_ENV_RE.test(key)) continue;
+		cleaned[key] = value;
+	}
+	return cleaned;
+}
+
 interface ProcessHooks {
 	cancel(): Promise<void>;
 }
@@ -360,7 +374,11 @@ function executeProcess(
 	archiveConfig?: ToolArchiveConfig,
 ): Promise<ExecResult> {
 	return new Promise((resolve, reject) => {
-		const child = spawn(program, args, { detached: true, stdio: [hooks ? "pipe" : "ignore", "pipe", "pipe"] });
+		const child = spawn(program, args, {
+			detached: true,
+			stdio: [hooks ? "pipe" : "ignore", "pipe", "pipe"],
+			...(hooks ? {} : { env: sanitizeHostChildEnv(process.env) }),
+		});
 		child.stdin?.on("error", () => {});
 		const heartbeat = hooks
 			? setInterval(() => {

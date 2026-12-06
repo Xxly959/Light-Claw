@@ -3,10 +3,17 @@ import { join } from "node:path";
 import type { Api, Model } from "@mariozechner/pi-ai";
 import { type FauxProviderRegistration, fauxAssistantMessage } from "@mariozechner/pi-ai";
 import { SessionManager } from "@mariozechner/pi-coding-agent";
-import { type AgentRunner, type AgentRunnerOverrides, type AgentRunResult, releaseRunner } from "../agent.js";
+import {
+	type AgentRunner,
+	type AgentRunnerOverrides,
+	type AgentRunResult,
+	releaseRunner,
+	resolveModelRef,
+} from "../agent.js";
 import type { GlobalRunScheduler, SchedulerLease } from "../concurrency/scheduler.js";
 import type { LightClawConfig } from "../config.js";
 import type { GoalStore } from "../goals/store.js";
+import * as log from "../log.js";
 import {
 	InMemorySessionLock,
 	SessionLockAbortedError,
@@ -183,7 +190,10 @@ export interface HttpSessionServiceOptions {
 	controlDir: string;
 	repository: SessionRepository;
 	scheduler: GlobalRunScheduler;
-	getOrCreateRunner(channelId: string): {
+	getOrCreateRunner(
+		channelId: string,
+		sessionModel?: Model<Api>,
+	): {
 		runner: AgentRunner;
 		store: ChannelStore;
 		goals: GoalStore;
@@ -322,10 +332,12 @@ interface ActiveRunHandle {
 	done: Promise<void>;
 }
 
-class RunEventPersister {
+export class RunEventPersister {
 	private pendingDelta = "";
 	private flushTimer: NodeJS.Timeout | undefined;
 	private writeChain: Promise<void> = Promise.resolve();
+	private persistErrors = 0;
+	private lastPersistError: unknown;
 
 	constructor(
 		private readonly runId: string,
@@ -333,7 +345,16 @@ class RunEventPersister {
 		private readonly flushMs: number,
 		private readonly flushChars: number,
 		private readonly onPersisted: (frame: RunStreamFrame) => void,
+		private readonly onError?: (error: unknown, eventType: SessionRunEventType) => void,
 	) {}
+
+	get errorCount(): number {
+		return this.persistErrors;
+	}
+
+	get lastError(): unknown {
+		return this.lastPersistError;
+	}
 
 	pushDelta(chunk: string): void {
 		if (!chunk) return;
@@ -383,16 +404,22 @@ class RunEventPersister {
 	private enqueuePersist(eventType: SessionRunEventType, data: SessionStreamEvent["data"]): void {
 		const payloadJson = JSON.stringify(data);
 		this.writeChain = this.writeChain.then(async () => {
-			const saved = await this.repository.appendRunEvent({
-				runId: this.runId,
-				eventType,
-				payloadJson,
-			});
-			this.onPersisted({
-				id: saved.eventId,
-				event: eventType,
-				data,
-			});
+			try {
+				const saved = await this.repository.appendRunEvent({
+					runId: this.runId,
+					eventType,
+					payloadJson,
+				});
+				this.onPersisted({
+					id: saved.eventId,
+					event: eventType,
+					data,
+				});
+			} catch (error) {
+				this.persistErrors += 1;
+				this.lastPersistError = error;
+				this.onError?.(error, eventType);
+			}
 		});
 	}
 }
@@ -464,15 +491,50 @@ export class HttpSessionService {
 		return await this.options.repository.purgeExpiredIdempotencyKeys(now);
 	}
 
+	private getFixedModel(): Model<Api> | undefined {
+		if (this.options.modelOverride) return this.options.modelOverride;
+		if (this.options.config.llmMode === "mock" && this.options.fauxProvider) {
+			return this.options.fauxProvider.getModel();
+		}
+		return undefined;
+	}
+
 	async createSession(
 		userId: string,
 		input: { title?: string; model_provider?: string; model_id?: string },
 	): Promise<SessionDto> {
-		const isMock = this.options.config.llmMode === "mock" && Boolean(this.options.fauxProvider);
-		const modelProvider = input.model_provider ?? (isMock ? "faux" : this.options.config.modelProvider);
-		const modelId =
-			input.model_id ??
-			(isMock ? (this.options.fauxProvider?.getModel().id ?? "faux-1") : this.options.config.modelId);
+		const fixedModel = this.getFixedModel();
+		const hasOverride = input.model_provider !== undefined || input.model_id !== undefined;
+		let modelProvider: string;
+		let modelId: string;
+
+		if (fixedModel) {
+			modelProvider = input.model_provider ?? fixedModel.provider;
+			modelId = input.model_id ?? fixedModel.id;
+			if (hasOverride && (modelProvider !== fixedModel.provider || modelId !== fixedModel.id)) {
+				throw new HttpApiError(
+					400,
+					"INVALID_ARGUMENT",
+					`当前运行模式固定使用模型 ${fixedModel.provider}/${fixedModel.id}，不支持覆写为 ${modelProvider}/${modelId}`,
+				);
+			}
+		} else {
+			modelProvider = input.model_provider ?? this.options.config.modelProvider;
+			modelId = input.model_id ?? this.options.config.modelId;
+			if (hasOverride) {
+				try {
+					resolveModelRef(
+						modelProvider,
+						modelId,
+						this.options.config.openaiBaseUrl,
+						this.options.config.modelsFile,
+					);
+				} catch (error) {
+					throw new HttpApiError(400, "INVALID_ARGUMENT", error instanceof Error ? error.message : String(error));
+				}
+			}
+		}
+
 		const record = await this.options.repository.createSession({
 			userId,
 			title: input.title,
@@ -751,16 +813,24 @@ export class HttpSessionService {
 			this.runDeltaFlushMs,
 			this.runDeltaFlushChars,
 			(frame) => {
-				execOpts.onEvent?.({
-					id: frame.id,
-					event: frame.event,
-					data: frame.data,
-				} as SessionStreamEvent);
+				try {
+					execOpts.onEvent?.({
+						id: frame.id,
+						event: frame.event,
+						data: frame.data,
+					} as SessionStreamEvent);
+				} catch {}
 				for (const sub of activeHandle.subscribers) {
 					try {
 						sub(frame);
 					} catch {}
 				}
+			},
+			(error, eventType) => {
+				log.logWarning(
+					`[${httpChannelIdForSession(runRecord.sessionId)}] RunEventPersister(${runRecord.id}) failed on ${eventType}`,
+					error instanceof Error ? error.message : String(error),
+				);
 			},
 		);
 
@@ -929,7 +999,31 @@ export class HttpSessionService {
 					signal: abortController.signal,
 				});
 				await sessionLease.assertValid();
-				const lease = this.options.getOrCreateRunner(channelId);
+				const fixedModel = this.getFixedModel();
+				let sessionModel: Model<Api> | undefined;
+				if (
+					!fixedModel &&
+					freshSession.modelProvider &&
+					freshSession.modelId &&
+					(freshSession.modelProvider !== this.options.config.modelProvider ||
+						freshSession.modelId !== this.options.config.modelId)
+				) {
+					try {
+						sessionModel = resolveModelRef(
+							freshSession.modelProvider,
+							freshSession.modelId,
+							this.options.config.openaiBaseUrl,
+							this.options.config.modelsFile,
+						);
+					} catch (error) {
+						throw new HttpApiError(
+							400,
+							"INVALID_ARGUMENT",
+							error instanceof Error ? error.message : String(error),
+						);
+					}
+				}
+				const lease = this.options.getOrCreateRunner(channelId, sessionModel);
 				const { runner, store } = lease;
 				const onAbortRun = () => runner.abort();
 				abortController.signal.addEventListener("abort", onAbortRun, { once: true });
@@ -1060,7 +1154,7 @@ export class HttpSessionService {
 				role: "assistant",
 				content: finalContent,
 				requestId: runRecord.requestId,
-				modelId: freshSession.modelId || undefined,
+				modelId: runResult?.modelId || freshSession.modelId || undefined,
 				inputTokens: runResult?.inputTokens ?? 0,
 				outputTokens: runResult?.outputTokens ?? 0,
 				costUsd: runResult?.cost ?? 0,

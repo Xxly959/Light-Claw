@@ -805,4 +805,124 @@ try {
 		expect(syncRunQuery.status).toBe(200);
 		expect(JSON.parse(syncRunQuery.body).data.status).toBe("completed");
 	});
+
+	it("RunEventPersister 单次落库失败不阻断后续 delta/done 事件且不产生未捕获拒绝", async () => {
+		const root = tempRoot();
+		const controlDir = join(root, "control");
+		const workDir = join(root, "work");
+		const store = new SqliteControlStore(join(controlDir, "lightclaw-state.sqlite"));
+		const repo = new SqliteSessionRepository(store);
+		await repo.init();
+		cleanups.push(() => store.close());
+
+		let failedOnce = false;
+		const originalAppendRunEvent = repo.appendRunEvent.bind(repo);
+		repo.appendRunEvent = async (input) => {
+			if (!failedOnce && input.eventType === "delta") {
+				failedOnce = true;
+				throw new Error("simulated transient db error");
+			}
+			return await originalAppendRunEvent(input);
+		};
+
+		const faux = registerFauxProvider({
+			api: "faux-persister-resilient",
+			provider: "faux-persister-resilient",
+			tokenSize: { min: 4, max: 6 },
+			tokensPerSecond: 1000,
+		});
+		cleanups.push(() => faux.unregister());
+		const reply =
+			"FIRST_CHUNK_0123456789_0123456789 " + "SECOND_CHUNK_0123456789_0123456789 " + "THIRD_CHUNK_0123456789_DONE";
+		faux.setResponses([() => fauxAssistantMessage(reply, { stopReason: "stop" })]);
+
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", onUnhandled);
+		cleanups.push(() => {
+			process.off("unhandledRejection", onUnhandled);
+		});
+
+		const rt = await createLightClawRuntime({
+			config: loadConfig({
+				LIGHTCLAW_TRANSPORT: "http",
+				LIGHTCLAW_CONTROL_DIR: controlDir,
+				LIGHTCLAW_DB_DRIVER: "sqlite",
+				LIGHTCLAW_LLM_MODE: "mock",
+				LIGHTCLAW_HTTP_HOST: "127.0.0.1",
+				LIGHTCLAW_HTTP_PORT: "0",
+				LIGHTCLAW_HTTP_API_KEYS: "lc_persist_key:alice",
+				LIGHTCLAW_RUN_DELTA_FLUSH_CHARS: "24",
+				LIGHTCLAW_RUN_DELTA_FLUSH_MS: "20",
+			}),
+			workingDir: workDir,
+			sandbox: { type: "host" },
+			sqliteStore: store,
+			sessionRepository: repo,
+			fauxProvider: faux,
+			modelOverride: faux.getModel(),
+			createTransport: passiveHttpTransport,
+		});
+		cleanups.push(() => rt.shutdown());
+		await rt.start();
+
+		const sessionId = (
+			JSON.parse(
+				(
+					await rt.opsServer!.handleRequest({
+						method: "POST",
+						url: "/api/v1/sessions",
+						headers: { authorization: "Bearer lc_persist_key" },
+						body: JSON.stringify({ title: "Persister Resilience" }),
+					})
+				).body,
+			) as { data: { id: string } }
+		).data.id;
+
+		const runId = (
+			JSON.parse(
+				(
+					await rt.opsServer!.handleRequest({
+						method: "POST",
+						url: `/api/v1/sessions/${sessionId}/runs`,
+						headers: { authorization: "Bearer lc_persist_key" },
+						body: JSON.stringify({ content: "test resilient persister" }),
+					})
+				).body,
+			) as { data: { id: string } }
+		).data.id;
+
+		await expect
+			.poll(
+				async () =>
+					(
+						JSON.parse(
+							(
+								await rt.opsServer!.handleRequest({
+									method: "GET",
+									url: `/api/v1/runs/${runId}`,
+									headers: { authorization: "Bearer lc_persist_key" },
+								})
+							).body,
+						) as { data: { status: string } }
+					).data.status,
+				{ timeout: 5_000, interval: 20 },
+			)
+			.toBe("completed");
+
+		expect(failedOnce).toBe(true);
+		expect(unhandled).toEqual([]);
+
+		const eventsRes = await rt.opsServer!.handleRequest({
+			method: "GET",
+			url: `/api/v1/runs/${runId}/events?last_event_id=0`,
+			headers: { authorization: "Bearer lc_persist_key" },
+		});
+		const frames = parseSseBody(eventsRes.body);
+		expect(frames[0]?.event).toBe("start");
+		expect(frames.some((f) => f.event === "delta")).toBe(true);
+		expect(frames[frames.length - 1]?.event).toBe("done");
+	});
 });

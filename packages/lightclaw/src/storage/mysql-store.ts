@@ -1221,13 +1221,21 @@ export class MysqlSessionRepository implements SessionRepository {
 		options: { includeUnexpired?: boolean } = {},
 	): Promise<SessionRunRecord[]> {
 		this.assertOpen();
-		const [rowsRaw] = await this.pool.query(
-			`SELECT id, lease_expires_at
-			FROM session_runs
-			WHERE status IN ('queued', 'running')
-			ORDER BY created_at ASC`,
-		);
 		const requireExpired = options.includeUnexpired !== true;
+		const [rowsRaw] = requireExpired
+			? await this.pool.execute(
+					`SELECT id, lease_expires_at
+					FROM session_runs
+					WHERE status IN ('queued', 'running') AND lease_expires_at <= ?
+					ORDER BY lease_expires_at ASC`,
+					[now],
+				)
+			: await this.pool.query(
+					`SELECT id, lease_expires_at
+					FROM session_runs
+					WHERE status IN ('queued', 'running')
+					ORDER BY created_at ASC`,
+				);
 		const nowMs = now.getTime();
 		const interrupted: SessionRunRecord[] = [];
 		for (const row of asRows(rowsRaw)) {

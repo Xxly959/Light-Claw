@@ -32,7 +32,7 @@ const RETRYABLE_HINTS = [
 	/\b429\b/,
 	/\b5\d\d\b/,
 	/timeout|timed out/i,
-	/fetch failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN/i,
+	/fetch failed|connection error|socket hang up|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN/i,
 	/rate limit|overloaded|capacity/i,
 ];
 

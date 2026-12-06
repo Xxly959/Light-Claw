@@ -42,11 +42,15 @@ export class SpanRecorder {
 
 	private readonly endpoint: string | undefined;
 
+	private readonly exportTimeoutMs: number;
+
 	private readonly collected: SpanRecord[] = [];
 
-	constructor(options: { workspaceDir: string; endpoint?: string }) {
+	constructor(options: { workspaceDir: string; endpoint?: string; exportTimeoutMs?: number }) {
 		this.workspaceDir = options.workspaceDir;
 		this.endpoint = options.endpoint?.trim() || undefined;
+		const timeout = options.exportTimeoutMs ?? 5_000;
+		this.exportTimeoutMs = Number.isFinite(timeout) && timeout >= 1 ? Math.trunc(timeout) : 5_000;
 	}
 
 	begin(
@@ -101,6 +105,7 @@ export class SpanRecorder {
 			method: "POST",
 			headers: { "content-type": "application/json" },
 			body,
+			signal: AbortSignal.timeout(this.exportTimeoutMs),
 		}).catch(() => {
 			// 导出失败只影响可观测性，不能影响任务执行。
 		});

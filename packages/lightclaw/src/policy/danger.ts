@@ -53,9 +53,9 @@ const BASH_RULES: readonly Rule[] = [
 ];
 
 const SENSITIVE_PATH =
-	/(?:^|[\\/])(?:\.env(?:\.[\w.-]+)?|\.npmrc|\.pypirc|auth\.json|credentials(?:\.json)?|id_(?:rsa|dsa|ecdsa|ed25519)|\.git[\\/]config|\.ssh(?:[\\/]|$))/i;
+	/(?:^|[\\/])(?:\.env(?:\.[\w.-]+)?|\.npmrc|\.pypirc|auth\.json|credentials(?:\.json)?|id_(?:rsa|dsa|ecdsa|ed25519)|\.git[\\/]config|\.ssh(?:[\\/]|$)|lightclaw-state\.sqlite(?:-(?:wal|shm))?$)/i;
 const SENSITIVE_EXTENSION = /\.(?:pem|p12|pfx|key|keystore)$/i;
-const SENSITIVE_SYSTEM = /^[\\/]?(?:etc[\\/](?:shadow|sudoers)|root[\\/]\.ssh)/i;
+const SENSITIVE_SYSTEM = /^[\\/]?(?:etc[\\/](?:shadow|sudoers)|root[\\/]\.ssh|proc[\\/](?:self|\d+)[\\/]environ)/i;
 
 function stringField(args: Record<string, unknown> | undefined, key: string): string | undefined {
 	const value = args?.[key];

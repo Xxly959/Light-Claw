@@ -6,6 +6,9 @@
  */
 
 import { createHash } from "node:crypto";
+import { lstatSync, realpathSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { isWithin } from "../goals/control.js";
 import { type ApprovalTicket, signatureFor } from "./approvals.js";
 import { type ChannelGrant, capabilitiesFor, missingCapabilities, type ToolCapability } from "./capabilities.js";
 import { assessDanger } from "./danger.js";
@@ -24,6 +27,51 @@ export interface DecideInput {
 	/** 工具自带的额外审批原因（如未列入只读白名单的外部 MCP 工具）。 */
 	approvalReasons?: readonly string[];
 	approvals?: { consume(signature: string): ApprovalTicket | undefined };
+	/** HTTP 宿主模式下将文件类工具严格限制在当前会话/频道目录内。 */
+	allowedPathRoot?: string;
+	pathBaseCwd?: string;
+}
+
+const FILE_BOUNDED_TOOLS = new Set(["read", "write", "edit", "attach"]);
+
+function resolvePhysicalWithMissingTail(absPath: string): string | undefined {
+	let current = absPath;
+	const trailing: string[] = [];
+	while (true) {
+		try {
+			lstatSync(current);
+			break;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code !== "ENOENT") return undefined;
+			const parent = dirname(current);
+			if (parent === current) return undefined;
+			trailing.push(current.slice(parent.length === 1 ? 1 : parent.length + 1));
+			current = parent;
+		}
+	}
+	let realAncestor: string;
+	try {
+		realAncestor = realpathSync(current);
+	} catch {
+		return undefined;
+	}
+	return trailing.length === 0 ? realAncestor : resolve(realAncestor, ...trailing.reverse());
+}
+
+/** 校验目标路径（解析符号链接后）是否严格位于允许的根目录内；悬空符号链接与非法路径一律拒绝。 */
+export function isPathWithinAllowedRoot(
+	rawPath: string,
+	allowedRoot: string,
+	baseCwd: string = process.cwd(),
+): boolean {
+	if (!rawPath || rawPath.includes("\0")) return false;
+	const realRoot = resolvePhysicalWithMissingTail(resolve(allowedRoot));
+	if (!realRoot) return false;
+	const candidate = resolve(baseCwd, rawPath);
+	const resolvedTarget = resolvePhysicalWithMissingTail(candidate);
+	if (!resolvedTarget) return false;
+	return isWithin(realRoot, resolvedTarget);
 }
 
 export interface DecisionResult {
@@ -95,6 +143,22 @@ export function decideToolCall(input: DecideInput): DecisionResult {
 			decision: "deny",
 			reason: `频道策略未授予能力：${missing.join(", ")}`,
 		};
+	}
+
+	if (input.allowedPathRoot && FILE_BOUNDED_TOOLS.has(input.toolName)) {
+		const rawPath =
+			typeof input.args?.path === "string"
+				? input.args.path
+				: typeof input.args?.file_path === "string"
+					? input.args.file_path
+					: undefined;
+		if (!rawPath || !isPathWithinAllowedRoot(rawPath, input.allowedPathRoot, input.pathBaseCwd)) {
+			return {
+				...base,
+				decision: "deny",
+				reason: "HTTP 宿主模式禁止访问当前会话目录之外的路径",
+			};
+		}
 	}
 
 	const reasons: string[] = [...assessment.reasons];

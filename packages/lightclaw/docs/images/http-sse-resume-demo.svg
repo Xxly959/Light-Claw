@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 630" width="980" height="630" role="img" aria-label="LightClaw HTTP/SSE Last-Event-ID resume and tenant isolation demo">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="980" height="630" rx="12" fill="url(#bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="0" y="0" width="980" height="44" rx="12" fill="#1e293b"/>
+  <rect x="0" y="30" width="980" height="14" fill="#1e293b"/>
+  <line x1="0" y1="44" x2="980" y2="44" stroke="#334155" stroke-width="1"/>
+  <circle cx="24" cy="22" r="6" fill="#ef4444"/>
+  <circle cx="44" cy="22" r="6" fill="#f59e0b"/>
+  <circle cx="64" cy="22" r="6" fill="#22c55e"/>
+  <text x="86" y="26" fill="#f8fafc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="13" font-weight="600">LightClaw HTTP/SSE Demo — Last-Event-ID Resume &amp; Tenant Isolation (Local mock/faux)</text>
+  <rect x="798" y="11" width="160" height="22" rx="11" fill="#0f172a" stroke="#38bdf8" stroke-width="1"/>
+  <text x="878" y="26" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">mode: mock/faux</text>
+  <text x="28" y="80" fill="#7dd3fc" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">[1] Create session &amp; enqueue async run (Alice)</text>
+  <text x="28" y="100" fill="#e2e8f0" font-weight="400" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">$ POST /api/v1/sessions  [Authorization: Bearer lc_alice_key]</text>
+  <text x="28" y="120" fill="#4ade80" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">HTTP/1.1 201 Created   session_id=&quot;fc0145ba-6cf2-4a5a-8aeb-b6775f9dc46e&quot;</text>
+  <text x="28" y="140" fill="#e2e8f0" font-weight="400" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">$ POST /api/v1/sessions/fc0145ba-6cf2-4a5a-8aeb-b6775f9dc46e/runs  [Idempotency-Key: demo-idem-001]</text>
+  <text x="28" y="160" fill="#4ade80" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">HTTP/1.1 202 Accepted  run_id=&quot;0450ef59-cf7e-47a2-99b2-d3ec3c31d0dc&quot;  status=&quot;queued&quot;</text>
+  <text x="28" y="180" fill="#94a3b8" font-weight="400" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">Replay w/ same key -&gt; 202 Accepted  X-Idempotency-Replayed: true  run_id=&quot;0450ef59-cf7e-47a2-99b2-d3ec3c31d0dc&quot;</text>
+  <text x="28" y="200" fill="#94a3b8" font-weight="400" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13"></text>
+  <text x="28" y="220" fill="#7dd3fc" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">[2] Connect SSE stream &amp; simulate mid-stream client disconnect</text>
+  <text x="28" y="240" fill="#e2e8f0" font-weight="400" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">$ GET /api/v1/runs/0450ef59-cf7e-47a2-99b2-d3ec3c31d0dc/events  [Last-Event-ID: 0]</text>
+  <text x="28" y="260" fill="#c084fc" font-weight="400" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">HTTP/1.1 200 OK   Content-Type: text/event-stream</text>
+  <text x="28" y="280" fill="#a5f3fc" font-weight="400" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">id: 1   event: start   data: {&quot;request_id&quot;:&quot;9ad07a35-b9c3-46e9-8ff5-65f9708c6bd4&quot;,&quot;session_id&quot;:&quot;fc0145ba-6cf2-4...</text>
+  <text x="28" y="300" fill="#a5f3fc" font-weight="400" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">id: 2   event: delta   data: {&quot;text&quot;:&quot;LightClaw HTTP/SSE verified: lea&quot;}</text>
+  <text x="28" y="320" fill="#a5f3fc" font-weight="400" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">id: 3   event: delta   data: {&quot;text&quot;:&quot;se fencing_token=1, Idempotency-Key repl&quot;}</text>
+  <text x="28" y="340" fill="#94a3b8" font-weight="400" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">^ client aborted socket after id: 3</text>
+  <text x="28" y="360" fill="#94a3b8" font-weight="400" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13"></text>
+  <text x="28" y="380" fill="#7dd3fc" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">[3] Reconnect with Last-Event-ID: 3 (zero missed / duplicated frames)</text>
+  <text x="28" y="400" fill="#e2e8f0" font-weight="400" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">$ GET /api/v1/runs/0450ef59-cf7e-47a2-99b2-d3ec3c31d0dc/events  [Last-Event-ID: 3]</text>
+  <text x="28" y="420" fill="#c084fc" font-weight="400" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">HTTP/1.1 200 OK   replaying id 4..6 (3 frames)</text>
+  <text x="28" y="440" fill="#a5f3fc" font-weight="400" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">id: 4   event: delta   data: {&quot;text&quot;:&quot;ay ok, Last-Event-ID resume completed cleanl&quot;}</text>
+  <text x="28" y="460" fill="#a5f3fc" font-weight="400" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">id: 5   event: delta   data: {&quot;text&quot;:&quot;y.&quot;}</text>
+  <text x="28" y="480" fill="#a5f3fc" font-weight="400" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">id: 6   event: done   data: {&quot;session_id&quot;:&quot;fc0145ba-6cf2-4a5a-8aeb-b6775f9dc46e&quot;,&quot;run_id&quot;:&quot;0450ef59-cf7e-47a2-9...</text>
+  <text x="28" y="500" fill="#34d399" font-weight="400" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">Verified: frames 1..6 monotonic, reconstructed text exact match</text>
+  <text x="28" y="520" fill="#94a3b8" font-weight="400" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13"></text>
+  <text x="28" y="540" fill="#7dd3fc" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">[4] Cross-tenant ownership check (Bob cannot probe Alice&apos;s session)</text>
+  <text x="28" y="560" fill="#e2e8f0" font-weight="400" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">$ GET /api/v1/sessions/fc0145ba-6cf2-4a5a-8aeb-b6775f9dc46e/messages  [Authorization: Bearer lc_bob_key]</text>
+  <text x="28" y="580" fill="#fbbf24" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">HTTP/1.1 404 Not Found  -&gt;  {&quot;code&quot;:&quot;SESSION_NOT_FOUND&quot;,&quot;message&quot;:&quot;会话不存在或无权访问&quot;,&quot;request_id&quot;:&quot;76fc18c8-1603-4ced...</text>
+</svg>

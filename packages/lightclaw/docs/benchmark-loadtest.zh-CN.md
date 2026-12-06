@@ -270,3 +270,39 @@ docker run --rm --network light-claw_default \
 2. **同宿主机回环容器网络**：`k6`、`nginx`、`app-1`/`app-2`、`mysql:8.4`、`redis:7-alpine` 均运行于同一台 macOS Docker Desktop（`10 CPUs, 7.75 GiB RAM`）的虚拟网卡桥接上，未经过跨机房/跨可用区网络 RTT；
 3. **共享工作区与进程级上限**：`<workDir>`（`context.jsonl`）仍为单宿主机共享 Docker 卷（跨物理机需改为对象存储或消息存储方案），且 `GlobalRunScheduler` / `ProviderGovernor` 并发上限仍按单实例生效（全集群 `N × limit`）；
 4. **结论边界**：上述数据验证的是 **LightClaw 后端 HTTP/SSE 协议栈、MySQL 8 连接池队列背压、`Idempotency-Key` 写入路径、Nginx 反向代理、Redis 分布式锁与共享 Lua 令牌桶开销**，不能直接等同于接入真实云端大模型 API 时的端到端生产 QPS。
+
+---
+
+## 12. 真实模型（`live`）档位 A 低并发端到端实测（DeepSeek API）
+
+在完成上述 `mock/faux` 200 路压测后，补充了一组 **真实云端大模型 API（`LIGHTCLAW_LLM_MODE=live`）** 的低并发端到端验证，用于确认真实流式解析、异步断线续传与主备自动降级链路可工作，并直接暴露不曾被 `faux` 覆盖的异常分类缺陷。
+
+### 测试配置与拓扑边界
+
+- **运行形态**：单实例 Node.js (`tsx packages/lightclaw/src/main.ts --sandbox=host`) + SQLite WAL (`LIGHTCLAW_DB_DRIVER=sqlite`) + 内存会话锁 (`LIGHTCLAW_SESSION_LOCK_MODE=memory`)，直接经公网 HTTPS 请求 `https://api.deepseek.com`（因当前执行沙箱禁止访问 `/var/run/docker.sock`，本组未叠加 Nginx/MySQL/Redis 容器层，与第 3–10 节多实例 `mock` 压测互补）。
+- **模型与并发参数**：`deepseek/deepseek-flash`（`deepseek-flash.models.json`，`api="openai-completions"`，`thinkingLevel="off"`），`LIGHTCLAW_MAX_CONCURRENT_RUNS=16`、`LIGHTCLAW_PROVIDER_MAX_CONCURRENCY=16`、`LIGHTCLAW_RATE_LIMIT_ENABLED=false`、`LIGHTCLAW_AUDIT_MAX_BYTES=67108864`。
+- **请求约束**：全部为无工具调用的短提示词、每会话最多 4 轮连续对话，单轮不累积长上下文。
+
+### 同步 SSE 实测结果（Check 1 / 2a / 2b）
+
+| 阶段 | 并发 × 轮次 | 总请求 | 成功 / 429 / 5xx / SSE异常 | 墙钟时长 (s) | 实测 RPS | TTFT P50 / P95 / Max (ms) | 总耗时 P50 / P95 / Max (ms) | 峰值 `sse_active_connections` | 总 `input` / `output` tokens |
+| :--- | :--- | ---: | :--- | ---: | ---: | :--- | :--- | ---: | :--- |
+| Check 1（冒烟） | `1 × 1` | 1 | `1 / 0 / 0 / 0`（100%） | — | — | `833.42`（单次） | `833.59`（单次） | — | `3,861 / 2` |
+| Check 2a | `5 × 4` | 20 | `20 / 0 / 0 / 0`（100%） | 2.87 | **6.97** | `619.28 / 825.59 / 827.05` | `638.11 / 825.69 / 854.45` | **5** | `79,074 / 232` |
+| Check 2b | `10 × 4` | 40 | `40 / 0 / 0 / 0`（100%） | 2.83 | **14.14** | `617.06 / 830.80 / 942.18` | `657.83 / 914.17 / 944.06` | **10** | `158,258 / 502` |
+
+> 说明：自定义 `deepseek-flash.models.json` 未填写 `cost` 单价字段，因此响应内 `cost_usd` 记为 `0`；Prometheus `lightclaw_model_attempts_total` 增量与总成功请求数严格一致（Check 2a = `20`、Check 2b = `40`）。
+
+### 异步断线续传与主备降级实测（Check 3 / Check 4）
+
+1. **Check 3（`live` 模式异步 `POST /runs` + 中途断连 + `Last-Event-ID` 续传）**：
+   - 首段连接以 `Last-Event-ID: 0` 订阅，收到 `2` 个 `delta` 帧（事件 ID `[1, 2, 3]`，累计 `34` 字符）后主动 `abort` 断连；
+   - 以 `Last-Event-ID: 3` 重连后收到事件 ID `[4, 5, 6]`（累计 `58` 字符）直至 `event: done`，ID 严格单调无重叠；
+   - 最终 `GET /api/v1/runs/:id` 状态为 `completed`，拼接文本 `34 + 58 = 92` 字符与落库持久化 `assistant_message.content` 及 `done` 帧完全一致（`input_tokens=3,865`、`output_tokens=55`）。
+2. **Check 4（主模型不可达自动降级 `broken-primary/broken-flash` -> `deepseek/deepseek-flash`）**：
+   - **修复前实测暴露的真实问题**：将主模型指向不可达本地端口 `http://127.0.0.1:1/v1` 后，OpenAI SDK 抛出 `APIConnectionError`（消息仅为 `"Connection error."`，不含 `ECONNREFUSED`），而 `src/model-router.ts` 中 `isRetryableModelError` 原 `RETRYABLE_HINTS` 未匹配 `connection error`，导致未切备且耗尽重试（Prometheus `broken-primary/broken-flash` `status="error"` 计 `4` 次，总耗时 `19,336.58 ms`，SSE 返回 `UPSTREAM_UNAVAILABLE`）。
+   - **修复后复测结果**：在 `RETRYABLE_HINTS` 补充 `connection error|socket hang up` 后复测 1 次请求，SSE 在 `2,149.04 ms`（TTFT `2,148.92 ms`）内完整返回 `FALLBACK_OK`（`input_tokens=3,846`、`output_tokens=4`、`0` 错误）；Prometheus `lightclaw_model_attempts_total` 精确记录 `broken-primary/broken-flash` `status="error"` = `1`、`deepseek/deepseek-flash` `status="success"` = `1`（注：`session-service.ts` 落库的 `assistant_message.model_id` 仍记录会话配置主模型名 `broken-flash`，实际命中模型以 `lightclaw_model_attempts_total` 为准）。
+
+### 实测边界
+
+- 本组验证仅覆盖 `1–10` 路短对话低并发与无工具单轮问答，**不可线性外推至 200 路真实模型并发**；真实高并发下仍受限于厂商账号 RPM/TPM 配额、工具执行沙箱耗时、长上下文与长流空闲保活超时。

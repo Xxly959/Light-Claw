@@ -12,6 +12,10 @@
 - **HTTP/SSE 多实例服务化**：MySQL 8 / SQLite WAL 双驱动仓储、Redis Lua 分布式锁 + `fencing_token` 库内校验、`Idempotency-Key` 跨格式重放、异步 Runs + SSE `Last-Event-ID` 续传；同机 `nginx + 2× app` `grafana/k6` 实测 200 路并发 SSE 长连接 0% 失败、全局共享限流精确收敛 `329` 次。
 
 <!-- 待补充脱敏后的飞书实机截图（/goal 运行卡与确认完成按钮）时，可放置于 packages/lightclaw/docs/images/feishu-goal.png 并替换或补充下方过渡图 -->
+![HTTP/SSE 异步任务与 Last-Event-ID 断线续传实录（本地 mock/faux 实测）](packages/lightclaw/docs/images/http-sse-resume-demo.svg)
+
+*图示：本地 HTTP/SSE 服务在 `mock/faux` 模式下实测捕获：`POST /sessions` → `POST /runs`（`202 Accepted` + `Idempotency-Key` 重放）→ 客户端第 3 帧主动断开 → 携带 `Last-Event-ID: 3` 无损续传 `4..6` 至 `done` → Bob 越权查询返回 `404 SESSION_NOT_FOUND`。*
+
 ![分层记忆正式评测成本-准确率帕累托前沿（M1 deepseek-flash，合成集）](eval/figures/81898cfb588e-cost-accuracy-pareto.png)
 
 *图示：自建合成集单模型（DeepSeek Flash，3,480 项）正式评测中各臂通过率与单项参考成本中位数对比（S2 与 S0 位于帕累托前沿，详见 [eval/report.md](eval/report.md)）。*

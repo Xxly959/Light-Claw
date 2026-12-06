@@ -82,6 +82,7 @@ export { buildSystemPrompt, buildWorkspaceGuide } from "./prompt-builder.js";
 
 export interface AgentRunResult {
 	stopReason: string;
+	modelId?: string;
 	errorMessage?: string;
 	budgetReason?: string;
 	deliveryError?: string;
@@ -616,6 +617,7 @@ export function createAgentRunner(
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		},
 		stopReason: "stop",
+		modelId: undefined as string | undefined,
 		errorMessage: undefined as string | undefined,
 		toolCalls: 0,
 		toolErrors: 0,
@@ -688,6 +690,9 @@ export function createAgentRunner(
 						capabilities: toolCapabilityMap.get(toolName),
 						approvalReasons: toolApprovalReasonsMap.get(toolName),
 						approvals: overrides.approvals,
+						...(config.transport === "http" && sandboxConfig.type === "host"
+							? { allowedPathRoot: channelDir, pathBaseCwd: process.cwd() }
+							: {}),
 					}),
 					trust,
 				}
@@ -979,6 +984,9 @@ export function createAgentRunner(
 				if (assistantMsg.stopReason) {
 					runState.stopReason = assistantMsg.stopReason;
 				}
+				if (assistantMsg.model) {
+					runState.modelId = assistantMsg.model;
+				}
 				if (assistantMsg.errorMessage) {
 					runState.errorMessage = assistantMsg.errorMessage;
 				}
@@ -1155,6 +1163,7 @@ export function createAgentRunner(
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 				};
 				runState.stopReason = "stop";
+				runState.modelId = undefined;
 				runState.errorMessage = undefined;
 				runState.terminalGoalText = undefined;
 				runState.toolCalls = 0;
@@ -1353,6 +1362,7 @@ export function createAgentRunner(
 				});
 				return {
 					stopReason: runState.stopReason,
+					...(runState.modelId ? { modelId: runState.modelId } : {}),
 					errorMessage: runState.errorMessage,
 					budgetReason,
 					deliveryError,

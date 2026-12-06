@@ -1,11 +1,11 @@
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApprovalStore } from "../src/policy/approvals.js";
 import { FULL_GRANT, grantForChannel, loadPolicySet } from "../src/policy/capabilities.js";
 import { assessDanger, isSensitivePath } from "../src/policy/danger.js";
-import { decideToolCall, digestArguments, stableStringify } from "../src/policy/decide.js";
+import { decideToolCall, digestArguments, isPathWithinAllowedRoot, stableStringify } from "../src/policy/decide.js";
 import { resolveTrust } from "../src/policy/trust.js";
 
 const roots: string[] = [];
@@ -82,6 +82,9 @@ describe("危险动作识别", () => {
 		expect(isSensitivePath("config/.env.local")).toBe(true);
 		expect(isSensitivePath("/home/app/.ssh/id_rsa")).toBe(true);
 		expect(isSensitivePath("certs/server.pem")).toBe(true);
+		expect(isSensitivePath("/proc/self/environ")).toBe(true);
+		expect(isSensitivePath("/var/lib/lightclaw/control/lightclaw-state.sqlite")).toBe(true);
+		expect(isSensitivePath("lightclaw-state.sqlite-wal")).toBe(true);
 		expect(isSensitivePath("scratch/report.md")).toBe(false);
 		expect(assessDanger("read", { path: ".env" }).dangerous).toBe(true);
 	});
@@ -220,5 +223,55 @@ describe("票据存储", () => {
 		const second = store.create(input);
 		expect(second.id).toBe(first.id);
 		expect(store.pending()).toHaveLength(1);
+	});
+});
+
+describe("目录边界限制（allowedPathRoot）", () => {
+	it("放行目录内合法路径，拒绝越界路径、.. 逃逸、外部符号链接与悬空符号链接", () => {
+		const root = tempRoot();
+		const sessionDir = join(root, "http-sess-1");
+		const outsideDir = join(root, "outside");
+		mkdirSync(sessionDir, { recursive: true });
+		mkdirSync(outsideDir, { recursive: true });
+		const insideFile = join(sessionDir, "notes.md");
+		const outsideFile = join(outsideDir, "secret.txt");
+		writeFileSync(insideFile, "ok");
+		writeFileSync(outsideFile, "secret");
+
+		const escapeLink = join(sessionDir, "escape.txt");
+		symlinkSync(outsideFile, escapeLink);
+		const danglingLink = join(sessionDir, "dangling.txt");
+		symlinkSync(join(outsideDir, "missing.txt"), danglingLink);
+
+		expect(isPathWithinAllowedRoot("notes.md", sessionDir, sessionDir)).toBe(true);
+		expect(isPathWithinAllowedRoot(join(sessionDir, "new-dir", "out.txt"), sessionDir, root)).toBe(true);
+		expect(isPathWithinAllowedRoot("../outside/secret.txt", sessionDir, sessionDir)).toBe(false);
+		expect(isPathWithinAllowedRoot(escapeLink, sessionDir, root)).toBe(false);
+		expect(isPathWithinAllowedRoot(danglingLink, sessionDir, root)).toBe(false);
+
+		const okRead = decideToolCall({
+			toolName: "read",
+			args: { path: insideFile },
+			trust: "untrusted",
+			grant: FULL_GRANT,
+			channelId: "http-sess-1",
+			allowedPathRoot: sessionDir,
+			pathBaseCwd: root,
+		});
+		expect(okRead.decision).toBe("allow");
+
+		for (const badPath of [outsideFile, "../outside/secret.txt", escapeLink, danglingLink]) {
+			const denied = decideToolCall({
+				toolName: "read",
+				args: { path: badPath },
+				trust: "untrusted",
+				grant: FULL_GRANT,
+				channelId: "http-sess-1",
+				allowedPathRoot: sessionDir,
+				pathBaseCwd: sessionDir,
+			});
+			expect(denied.decision).toBe("deny");
+			expect(denied.reason).toContain("禁止访问当前会话目录之外的路径");
+		}
 	});
 });

@@ -954,4 +954,37 @@ describe("SessionRepository 幂等键生命周期、租约接管与 TTL 清理",
 		expect(interrupted?.errorCode).toBe("INTERRUPTED");
 		expect(fake.ops.some((o) => o.sql?.includes("INSERT INTO session_run_events"))).toBe(true);
 	});
+
+	it("markExpiredRunsInterrupted 将 lease_expires_at <= ? 下推到 SQL WHERE 且 SQLite 命中复合索引", async () => {
+		const cutoff = new Date("2026-12-05T10:05:00.000Z");
+		const fake = createFakeMysqlPool();
+		const mysqlRepo = new MysqlSessionRepository({ pool: fake.pool });
+		await mysqlRepo.markExpiredRunsInterrupted(cutoff);
+		const selectOp = fake.ops.find((o) => o.sql?.includes("FROM session_runs"));
+		expect(selectOp?.sql).toContain("AND lease_expires_at <= ?");
+		expect(selectOp?.params).toEqual([cutoff]);
+
+		const store = new SqliteControlStore(":memory:");
+		const sqliteRepo = new SqliteSessionRepository(store);
+		const sess = await sqliteRepo.createSession({ userId: "alice", title: "run-idx" });
+		await sqliteRepo.createRun({
+			sessionId: sess.id,
+			userId: "alice",
+			requestId: "req-idx",
+			inputContent: "hi",
+			ownerInstanceId: "app-1",
+			leaseTtlMs: 1_000,
+			now: new Date("2026-12-05T10:00:00.000Z"),
+		});
+		const expired = await sqliteRepo.markExpiredRunsInterrupted(cutoff);
+		expect(expired).toHaveLength(1);
+		expect(expired[0].status).toBe("interrupted");
+
+		const plan = store.explainQueryPlan(
+			"SELECT id, lease_expires_at FROM session_runs WHERE status IN ('queued', 'running') AND lease_expires_at <= ? ORDER BY lease_expires_at ASC",
+			cutoff.toISOString(),
+		);
+		expect(plan.some((row) => row.detail.includes("idx_session_runs_status_lease"))).toBe(true);
+		store.close();
+	});
 });

@@ -7,9 +7,9 @@
 ## 1. SQLite WAL 统一控制面与 FTS5 增量索引（`src/storage/sqlite-store.ts`）
 
 - **单库 ACID 事务与 WAL**：默认在 `<controlDir>/lightclaw-state.sqlite`（权限 `0o600`，`lstatSync` 校验拒绝符号链接）开启 `PRAGMA journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`，由 `schema_migrations` 管理版本化表结构。
-- **审计双写与索引查询**：[audit/tool-audit.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/audit/tool-audit.ts) 与 [observability.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/observability.ts) 在写入原有 JSONL 权威日志的同时，自动镜像至 `tool_audit_events`（建有 `(channel_id, ts)`、`(tool_name, outcome)`、`(decision, ts)`、`(run_id)` 复合索引）与 `run_events`。`lightclaw-audit` CLI 新增 `--since=<ISO>`、`--until=<ISO>`、`--stats` 并优先走 SQLite 只读索引查询。
+- **审计双写与索引查询**：[audit/tool-audit.ts](../src/audit/tool-audit.ts) 与 [observability.ts](../src/observability.ts) 在写入原有 JSONL 权威日志的同时，自动镜像至 `tool_audit_events`（建有 `(channel_id, ts)`、`(tool_name, outcome)`、`(decision, ts)`、`(run_id)` 复合索引）与 `run_events`。`lightclaw-audit` CLI 新增 `--since=<ISO>`、`--until=<ISO>`、`--stats` 并优先走 SQLite 只读索引查询。
 - **乐观锁与租约原语**：提供 `inbox_ledger` 的 `compareAndSwapInboxStatus`（基于 `revision` 原子 CAS）以及 `channel_leases`（带单调递增 `fencing_token` 与过期接管的频道排他租约）。
-- **冷归档 FTS5 增量索引**：[archive-search.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/memory/archive-search.ts) 将 LightClaw 的中英双语分词结果写入 `archive_chunks` + `archive_chunks_fts`（`unicode61`），通过 `(dev, ino, byte_offset)` 追踪文件增量追加或轮转截断，避免每次检索 `log.jsonl` 都全量读入 `16 MiB` 重算 BM25。
+- **冷归档 FTS5 增量索引**：[archive-search.ts](../src/memory/archive-search.ts) 将 LightClaw 的中英双语分词结果写入 `archive_chunks` + `archive_chunks_fts`（`unicode61`），通过 `(dev, ino, byte_offset)` 追踪文件增量追加或轮转截断，避免每次检索 `log.jsonl` 都全量读入 `16 MiB` 重算 BM25。
 
 ---
 
@@ -19,7 +19,7 @@
 - **共享熔断器与令牌桶限流（`ProviderGovernor` + `TokenBucketLimiter`）**：
   - 按 `provider/model` 维护跨频道共享的 3 态熔断器（`closed` → `open` → `half-open`），冷却期后只放行**单个并发探针**，探针失败指数退避，消除多频道并发重试引起的惊群效应。
   - 支持单供应商并发舱壁（`LIGHTCLAW_PROVIDER_MAX_CONCURRENCY`，默认 `8`）及可选 RPM 令牌桶限流（`LIGHTCLAW_PROVIDER_RPM`）。
-- **MCP 并发舱壁**：[mcp/manager.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/mcp/manager.ts) 按 server 限制在途工具调用并发（`maxConcurrentCalls`，默认 `4`，范围 `1..32`）。
+- **MCP 并发舱壁**：[mcp/manager.ts](../src/mcp/manager.ts) 按 server 限制在途工具调用并发（`maxConcurrentCalls`，默认 `4`，范围 `1..32`）。
 
 ---
 

@@ -294,7 +294,7 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 		return new ChannelStore({ workingDir, botToken: config.slack?.botToken });
 	}
 
-	function getState(channelId: string): ChannelState {
+	function getState(channelId: string, sessionModel?: Model<Api>): ChannelState {
 		return channelStates.getOrCreate(channelId, () => {
 			const channelDir = join(workingDir, channelId);
 			const goals = goalStore(channelId);
@@ -320,6 +320,9 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 				visibleChannelDir: `${channelSandbox.type === "docker" ? "/workspace" : workingDir}/${channelId}`,
 			};
 			const mcpTools = mcpManager?.getToolsForChannel(channelId, archiveConfig);
+			const effectiveModel =
+				sessionModel ?? options.modelOverride ?? (fauxProvider ? fauxProvider.getModel() : undefined);
+			const useFauxKey = !sessionModel && (Boolean(options.modelOverride) || Boolean(fauxProvider));
 			return {
 				running: false,
 				inUse: 0,
@@ -332,11 +335,11 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 					sharedModelRouters,
 					providerGovernor,
 					metrics,
-					...(options.modelOverride
-						? { model: options.modelOverride, apiKey: "faux-local-key" }
-						: fauxProvider
-							? { model: fauxProvider.getModel(), apiKey: "faux-local-key" }
-							: {}),
+					...(effectiveModel
+						? useFauxKey
+							? { model: effectiveModel, apiKey: "faux-local-key" }
+							: { model: effectiveModel }
+						: {}),
 					...(mcpTools && mcpTools.length > 0 ? { mcpTools } : {}),
 				}),
 				stopRequested: false,
@@ -945,8 +948,8 @@ export async function createLightClawRuntime(options: RuntimeOptions) {
 				scheduler,
 				sessionLock,
 				releaseRunner: options.releaseRunner ?? releaseRunner,
-				getOrCreateRunner: (channelId) => {
-					const state = getState(channelId);
+				getOrCreateRunner: (channelId, sessionModel) => {
+					const state = getState(channelId, sessionModel);
 					state.inUse++;
 					let released = false;
 					return {

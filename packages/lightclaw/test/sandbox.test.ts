@@ -1,11 +1,12 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, watch } from "node:fs";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createExecutor, parseSandboxArg } from "../src/sandbox.js";
+import { createExecutor, parseSandboxArg, sanitizeHostChildEnv } from "../src/sandbox.js";
 
 const archives: string[] = [];
 afterEach(async () => {
@@ -176,6 +177,33 @@ describe("宿主执行器错误与输出", () => {
 		).rejects.toThrow(/abort/i);
 		expect((await executor.exec("printf recovered")).stdout).toBe("recovered");
 	});
-});
 
-import { createHash } from "node:crypto";
+	it("宿主执行器子进程剥离敏感环境变量并保留 PATH 与 TMPDIR", async () => {
+		vi.stubEnv("LIGHTCLAW_HTTP_API_KEYS", "lc_secret_key:alice");
+		vi.stubEnv("LIGHTCLAW_MYSQL_PASSWORD", "mysql_secret_123");
+		vi.stubEnv("OPENAI_API_KEY", "sk-secret-openai-123");
+		vi.stubEnv("LIGHTCLAW_OPS_AUTH_TOKEN", "ops_secret_123");
+
+		const sanitized = sanitizeHostChildEnv(process.env);
+		expect(sanitized.LIGHTCLAW_HTTP_API_KEYS).toBeUndefined();
+		expect(sanitized.LIGHTCLAW_MYSQL_PASSWORD).toBeUndefined();
+		expect(sanitized.OPENAI_API_KEY).toBeUndefined();
+		expect(sanitized.LIGHTCLAW_OPS_AUTH_TOKEN).toBeUndefined();
+		expect(sanitized.PATH).toBe(process.env.PATH);
+
+		const res = await createExecutor({ type: "host" }).exec(
+			nodeCommand(
+				"console.log(JSON.stringify({ apiKeys: process.env.LIGHTCLAW_HTTP_API_KEYS ?? null, mysqlPwd: process.env.LIGHTCLAW_MYSQL_PASSWORD ?? null, openai: process.env.OPENAI_API_KEY ?? null, opsToken: process.env.LIGHTCLAW_OPS_AUTH_TOKEN ?? null, hasPath: Boolean(process.env.PATH), hasTmpdir: process.env.TMPDIR !== undefined }))",
+			),
+		);
+		expect(res.code).toBe(0);
+		expect(JSON.parse(res.stdout)).toEqual({
+			apiKeys: null,
+			mysqlPwd: null,
+			openai: null,
+			opsToken: null,
+			hasPath: true,
+			hasTmpdir: process.env.TMPDIR !== undefined,
+		});
+	});
+});

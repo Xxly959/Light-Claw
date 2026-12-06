@@ -4215,3 +4215,121 @@ LightClaw 原有 `packages/lightclaw/Dockerfile` 仅是工具沙箱容器（Alpi
 实际边界：
 - 所有改动仅保存在本地 `codex/memory-retrieval` 与本地展示分支 `release/lightclaw-v2`，未向任何远端执行 `git push` 或合并至 `main`（避免触发 `.github/workflows/deploy.yml` 线上自动部署）。
 - 案例 1 与案例 2 数据引用既有 Docker Compose + `grafana/k6` `mock/faux` 压测实录；本次收尾未修改运行时代码，亦未在真实 MySQL 8 容器执行 `004_async_runs.sql` 在线 DDL。
+
+
+## 2026-12-05 本地后端八股与中间件 5 周面试路线规划文档
+
+工程问题与触发背景：
+- 仓库此前已具备面向 Agent 主线的 [interview-zero-to-offer.zh-CN.md](packages/lightclaw/docs/interview-zero-to-offer.zh-CN.md) 与 [interview-deep-qa.zh-CN.md](packages/lightclaw/docs/interview-deep-qa.zh-CN.md)，但近期新落地的 HTTP/SSE 多实例后端基建（MySQL 8、SQLite WAL、Redis Lua 锁与限流、`Idempotency-Key` 幂等、异步 `202` 与 `Last-Event-ID` 断线续传、Nginx 反代、公平调度与熔断、`grafana/k6` 压测及真实排障）尚缺乏针对“零后端八股基础、已有 Agent 基础”学习者的体系化学习路线规划。
+
+核心改动与工作区边界：
+1. 新增 [interview-backend-roadmap.zh-CN.md](packages/lightclaw/docs/interview-backend-roadmap.zh-CN.md)（命中 `.gitignore` 规则 `/packages/lightclaw/docs/interview-*.md` 仅保留本地）：按 5 周（35 天）六阶段组织后端八股、中间件与 LightClaw 源码映射、每日执行表、定向验证命令、大厂面试连环追问与答题要点、架构演进扩展八股及通关自检表。
+2. 更新本地资料入口 [本地学习资料.md](本地学习资料.md)（命中 `.gitignore` 规则 `/本地学习资料.md`），在 `## 从这里开始` 首条登记本次新增的后端与中间件学习路线，并明确与 11 月 26 日 Agent 主线资料的分工。
+3. 本次改动均为 `.gitignore` 本地学习/台账文档，未修改任何源码、配置文件或工作区既有未提交改动（既有 `eval/`、`roadmap.md`、`packages/lightclaw/src/memory/abstention-guard.ts` 及 `packages/lightclaw/test/memory-closed-loop.test.ts` 保持原样）。
+
+影响文件：
+- [packages/lightclaw/docs/interview-backend-roadmap.zh-CN.md](packages/lightclaw/docs/interview-backend-roadmap.zh-CN.md)（新建，本地忽略）
+- [本地学习资料.md](本地学习资料.md)（更新，本地忽略）
+- [docs/engineering-change-log.zh-CN.md](docs/engineering-change-log.zh-CN.md)（追加记录，本地忽略）
+
+验证命令与观测结果：
+1. 相对路径链接与合规校验脚本（检查 `packages/lightclaw/docs/interview-backend-roadmap.zh-CN.md` 与 `本地学习资料.md`）：
+   - `packages/lightclaw/docs/interview-backend-roadmap.zh-CN.md`：全部相对链接零断链（`broken = 0`）、无 `file://` 或绝对路径链接、`Emoji hits = 0`；
+   - `本地学习资料.md`：除既有的 `.local-only/resume/徐良宇-Agent开发实习生-简历.pdf` 本地缺失外，其余链接（含新增第 1 条路线文档链接）均有效解析。
+2. `git check-ignore -v` 与 `git status --short`：
+   - `packages/lightclaw/docs/interview-backend-roadmap.zh-CN.md` 命中 `.gitignore:58`、[`本地学习资料.md`](本地学习资料.md) 命中 `.gitignore:66`，均未出现在待跟踪/未跟踪公开列表中；
+   - `docs/engineering-change-log.zh-CN.md` 为既已跟踪台账文件（按 `AGENTS.md` 要求追加记录），工作区既有 `eval/`、`roadmap.md`、`abstention-guard.ts` 等改动未受影响；未执行 `git commit`。
+
+
+## 2026-12-05 HTTP 多租户路径隔离、模型覆写契约、RunEventPersister 容错与查询/追踪加固
+
+工程问题与触发背景：
+- 代码评审发现 4 类影响演示/面试可信度的高优先级工程边界：
+  1. `LIGHTCLAW_TRANSPORT=http` 在默认 `host` 模式下虽将来源信任降级为 `untrusted`，但 `requiresApprovalUnderTrust` 对 `fs:read` 直接放行且未限制路径根目录，导致跨会话 `context.jsonl` 或 `/proc/self/environ` 可被读取；`HostExecutor` 子进程也继承了宿主敏感环境变量；
+  2. `POST /api/v1/sessions` 接收并持久化 `model_provider` / `model_id`，但 `runtime.ts` 与 `executeRun` 始终使用全局 `config` 模型，存在接口契约与真实执行不一致；
+  3. `RunEventPersister.writeChain` 缺少单步异常隔离，单次 `appendRunEvent` 失败会污染整条写链并阻断后续 `delta` / `done` 事件（同时存在未捕获 Promise 拒绝风险）；
+  4. `markExpiredRunsInterrupted` 未将 `lease_expires_at <= ?` 下推到 SQL `WHERE`（未用满 `idx_session_runs_status_lease` 复合索引），`SpanRecorder.post` 远端 OTLP 导出缺少超时信号。
+
+核心改动与工作区边界：
+1. **HTTP 宿主模式路径边界与宿主子进程环境清理**：
+   - 在 [decide.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/policy/decide.ts) 新增 `isPathWithinAllowedRoot` 与 `DecideInput.allowedPathRoot` / `pathBaseCwd`，解析缺失尾部路径的最近存在祖先 `realpathSync`，在 `HTTP + host` 模式下（[agent.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/agent.ts)）强制将 `read` / `write` / `edit` / `attach` 限制在当前 `channelDir` 内（拒绝相对路径逃逸、外部符号链接与悬空符号链接，同时保留 `bash` 走 `untrusted -> approve` 的既有契约）；
+   - 在 [danger.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/policy/danger.ts) 补充 `/proc/(self|<pid>)/environ` 与 `lightclaw-state.sqlite*` 敏感路径规则；
+   - 在 [sandbox.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/sandbox.ts) 导出 `sanitizeHostChildEnv`，在 `HostExecutor` 派生子进程时剥离 `LIGHTCLAW_HTTP_API_KEYS`、`LIGHTCLAW_OPS_AUTH_TOKEN`、`LIGHTCLAW_MYSQL_*`、`LIGHTCLAW_REDIS_URL`、`LIGHTCLAW_FEISHU_*`、`LIGHTCLAW_SLACK_*`、`MYSQL_*` 及 `*_API_KEY`/`*_SECRET`/`*_TOKEN`/`*_PASSWORD` 等敏感环境变量。
+2. **`RunEventPersister` 异常隔离与会话模型覆写生效**：
+   - 在 [session-service.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/http/session-service.ts) 导出 `RunEventPersister`，为 `enqueuePersist` 增加 `try/catch` 隔离、`errorCount`/`lastError` 状态及 `onError` 日志回调，并对 `execOpts.onEvent` 加保护，确保单次落库异常不会触发未捕获拒绝或阻断后续事件；
+   - 在 `HttpSessionService.createSession` 与 `executeRun` 中对 `model_provider` / `model_id` 进行启动模式校验与 `resolveModelRef` 解析，配合 [runtime.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/runtime.ts) 与 [agent.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/agent.ts)（新增 `AgentRunResult.modelId`）在 `live` 模式下将指定模型真实传入 `AgentRunner` 并以实际执行模型写入 `messages.model_id`；`mock` 模式下不匹配的覆写直接返回 `400 INVALID_ARGUMENT`。
+3. **SQL 索引下推与 OTLP 导出超时**：
+   - 在 [mysql-store.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/storage/mysql-store.ts) 与 [sqlite-store.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/storage/sqlite-store.ts) 的 `markExpiredRunsInterrupted`（`includeUnexpired !== true`）将 `AND lease_expires_at <= ?` 下推至 SQL `WHERE` 并按 `lease_expires_at ASC` 排序；
+   - 在 [spans.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/telemetry/spans.ts) 为 `SpanRecorder` 增加 `exportTimeoutMs`（默认 `5,000 ms`）并在 `fetch` 中传入 `AbortSignal.timeout(this.exportTimeoutMs)`。
+4. **既有未提交改动隔离**：工作区此前存在的 `packages/lightclaw/src/memory/abstention-guard.ts`、`packages/lightclaw/test/memory-closed-loop.test.ts`、`eval/` 与 `roadmap.md` 均原样保留，未作修改或回退；未执行 `git commit`。
+
+影响文件：
+- 产品源码：[agent.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/agent.ts)、[session-service.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/http/session-service.ts)、[runtime.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/runtime.ts)、[decide.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/policy/decide.ts)、[danger.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/policy/danger.ts)、[sandbox.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/sandbox.ts)、[mysql-store.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/storage/mysql-store.ts)、[sqlite-store.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/storage/sqlite-store.ts)、[spans.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/telemetry/spans.ts)
+- 测试与变更记录：[async-runs.test.ts](file:///Users/x/Light-Claw/packages/lightclaw/test/async-runs.test.ts)、[http-session-api.test.ts](file:///Users/x/Light-Claw/packages/lightclaw/test/http-session-api.test.ts)、[policy-core.test.ts](file:///Users/x/Light-Claw/packages/lightclaw/test/policy-core.test.ts)、[sandbox.test.ts](file:///Users/x/Light-Claw/packages/lightclaw/test/sandbox.test.ts)、[session-storage.test.ts](file:///Users/x/Light-Claw/packages/lightclaw/test/session-storage.test.ts)、[audit-routing.test.ts](file:///Users/x/Light-Claw/packages/lightclaw/test/audit-routing.test.ts)、[CHANGELOG.md](file:///Users/x/Light-Claw/packages/lightclaw/CHANGELOG.md)、[engineering-change-log.zh-CN.md](file:///Users/x/Light-Claw/docs/engineering-change-log.zh-CN.md)
+
+验证命令与观测结果：
+1. `cd packages/lightclaw && TMPDIR=/private/tmp npx tsx ../../node_modules/vitest/dist/cli.js --run test/async-runs.test.ts test/http-session-api.test.ts test/http-protocol-auth.test.ts test/policy-core.test.ts test/sandbox.test.ts test/session-storage.test.ts test/audit-routing.test.ts test/channel-isolation.test.ts`：退出码 `0`，`Test Files 8 passed (8)`、`Tests 110 passed (110)`（新增覆盖 HTTP 跨会话/符号链接读拒绝与本人目录放行、mock/live 会话模型覆写、`RunEventPersister` 瞬时错误恢复、宿主敏感环境变量清理、SQLite/MySQL 租约下推及 `idx_session_runs_status_lease` 命中、OTLP `AbortSignal` 超时）。
+2. `npm run check`（仓库根目录）：退出码 `0`（Biome 检查 799 个文件 0 修复/0 警告、`tsgo --noEmit`、`check:browser-smoke` 与 `packages/web-ui` 73 + 3 文件检查全部通过）。
+
+实际边界：
+- 本次验证基于本地 SQLite WAL、MySQL Mock 连接池、`faux` 模型与 `globalThis.fetch` spy；未连接真实在线 MySQL 8 实例或真实 OTLP Collector 实测；
+- 多租户硬隔离仍建议配合 Docker 频道容器使用，HTTP 宿主模式下的 `allowedPathRoot` 仅作用于受管文件工具，若显式放行 `untrusted` 审批后的 `bash` 仍具备宿主 Shell 能力。
+
+
+## 2026-12-05 真实模型（`live`）档位 A 端到端验证与 `ModelRouter` 连接错误降级修复
+
+工程问题与触发背景：
+- 此前压测均为 `LIGHTCLAW_LLM_MODE=mock`（`faux` provider）下的 200 路并发 SSE 与多实例验证，尚未针对真实云端模型（`LIGHTCLAW_LLM_MODE=live`，`deepseek/deepseek-flash`）执行端到端并发 SSE、异步 `Last-Event-ID` 断线续传及主备降级实测。
+- 实测第 4 项（主模型指向不可达本地端点 `http://127.0.0.1:1/v1` 并配置 `LIGHTCLAW_MODEL_FALLBACKS=deepseek/deepseek-flash`）时发现真实故障：OpenAI SDK 抛出 `APIConnectionError`，其错误消息仅包含 `"Connection error."`（不含 `ECONNREFUSED` 或 `fetch failed`），导致 [model-router.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/model-router.ts#L31-L42) 的 `isRetryableModelError` 返回 `false`，主备切换未触发（`broken-primary/broken-flash` 记 4 次 `status="error"`，总耗时 `19,336.58 ms`，SSE 返回 `event: error` / `UPSTREAM_UNAVAILABLE`）。
+
+根因分析与改动内容：
+1. **修复连接错误可重试判定**：在 [packages/lightclaw/src/model-router.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/model-router.ts#L31-L42) 的 `RETRYABLE_HINTS` 中补充 `connection error|socket hang up`，使 OpenAI SDK `APIConnectionError` 与常见断连报错可正确进入主备切换与熔断计数；在 [packages/lightclaw/test/audit-routing.test.ts](file:///Users/x/Light-Claw/packages/lightclaw/test/audit-routing.test.ts#L137-L146) 新增 `"Connection error."` 与 `"socket hang up"` 回归断言。
+2. **补充真实模型档位 A 实测记录与变更条目**：
+   - 在 [packages/lightclaw/docs/benchmark-loadtest.zh-CN.md](file:///Users/x/Light-Claw/packages/lightclaw/docs/benchmark-loadtest.zh-CN.md) 追加第 12 节，记录 `deepseek/deepseek-flash` 在单实例 `tsx` + SQLite WAL + 内存锁下的冒烟、5 路/10 路并发 SSE、异步 `Last-Event-ID` 断线续传及修复前后主备降级实测数据；
+   - 在 [packages/lightclaw/CHANGELOG.md](file:///Users/x/Light-Claw/packages/lightclaw/CHANGELOG.md) 的 `## [Unreleased]` / `### Fixed` 追加条目。
+3. **工作区既有未提交改动区分**：工作区此前已存在的 `eval/`、`roadmap.md`、`packages/lightclaw/src/memory/abstention-guard.ts` 与 `packages/lightclaw/test/memory-closed-loop.test.ts` 未触动，仅保留原样；未执行 `git commit`。
+
+影响文件：
+- [packages/lightclaw/src/model-router.ts](file:///Users/x/Light-Claw/packages/lightclaw/src/model-router.ts)
+- [packages/lightclaw/test/audit-routing.test.ts](file:///Users/x/Light-Claw/packages/lightclaw/test/audit-routing.test.ts)
+- [packages/lightclaw/docs/benchmark-loadtest.zh-CN.md](file:///Users/x/Light-Claw/packages/lightclaw/docs/benchmark-loadtest.zh-CN.md)
+- [packages/lightclaw/CHANGELOG.md](file:///Users/x/Light-Claw/packages/lightclaw/CHANGELOG.md)
+- [docs/engineering-change-log.zh-CN.md](file:///Users/x/Light-Claw/docs/engineering-change-log.zh-CN.md)
+
+验证命令与观测结果：
+1. `cd packages/lightclaw && TMPDIR=/private/tmp npx tsx ../../node_modules/vitest/dist/cli.js --run test/audit-routing.test.ts`：退出码 `0`，`Test Files 1 passed (1)`、`Tests 12 passed (12)`。
+2. `npm run check`（仓库根目录）：退出码 `0`（Biome 检查 799 个文件 0 错误/0 警告、`tsgo --noEmit`、`check:browser-smoke` 与 `packages/web-ui` 检查全部通过）。
+3. 档位 A 真实模型（`LIGHTCLAW_LLM_MODE=live`，`deepseek/deepseek-flash`，无工具短提示词）端到端实测（运行脚本位于本次会话 scratch 目录 `run-live-tier-a.mjs`）：
+   - **Check 1（冒烟 1 次）**：`200` SSE 完整返回 `PONG`，TTFT `833.42 ms`、总耗时 `833.59 ms`，`input=3,861`、`output=2`。
+   - **Check 2a（5 并发 × 4 轮 = 20 次）**：`20/20`（100%）成功、`0` 次 429/5xx/SSE 错误，墙钟 `2.87 s`、RPS `6.97`，TTFT P50/P95/Max = `619.28 / 825.59 / 827.05 ms`，总耗时 P50/P95/Max = `638.11 / 825.69 / 854.45 ms`，峰值 `lightclaw_sse_active_connections = 5`，`input=79,074`、`output=232`。
+   - **Check 2b（10 并发 × 4 轮 = 40 次）**：`40/40`（100%）成功、`0` 次 429/5xx/SSE 错误，墙钟 `2.83 s`、RPS `14.14`，TTFT P50/P95/Max = `617.06 / 830.80 / 942.18 ms`，总耗时 P50/P95/Max = `657.83 / 914.17 / 944.06 ms`，峰值 `lightclaw_sse_active_connections = 10`，`input=158,258`、`output=502`。
+   - **Check 3（异步 `POST /runs` + 中断 + `Last-Event-ID` 续传）**：`Last-Event-ID=0` 收到 `[1, 2, 3]`（34 字符）后主动断开；`Last-Event-ID=3` 续传收到 `[4, 5, 6]`（58 字符）并完成，拼接 `92` 字符与落库 `assistant_message` 及 `done` 帧完全一致（`input=3,865`、`output=55`）。
+   - **Check 4（主模型不可达自动降级复测）**：修复前 `broken-primary/broken-flash` 报错 `4` 次且未降级（`19,336.58 ms`）；修复后单次请求在 `2,149.04 ms`（TTFT `2,148.92 ms`）内切至 `deepseek/deepseek-flash` 并完整返回 `FALLBACK_OK`（`input=3,846`、`output=4`），`lightclaw_model_attempts_total` 增量精确记录 `broken-primary/broken-flash` `error=1` 与 `deepseek/deepseek-flash` `success=1`。
+
+实际边界：
+- 因执行环境沙箱拒绝访问 `/var/run/docker.sock`，本轮未拉起 `nginx + mysql + redis` 多实例容器栈，实测基于单实例 `tsx` + SQLite WAL + 内存锁完成；
+- 实测仅覆盖 1–10 路低并发短对话，不可外推为 200 路真实模型并发承载能力；`deepseek-flash.models.json` 未配置价格倍率，`cost_usd` 显示为 `0`（实际费用按 DeepSeek 平台账单结算）。
+
+
+## 2026-12-05 仓库门面修复、HTTP/SSE 断线续传实录 SVG 与发布触发收口
+
+工程问题与触发背景：
+- [packages/lightclaw/docs/backend-architecture.zh-CN.md](packages/lightclaw/docs/backend-architecture.zh-CN.md) 中存在 4 处本地绝对路径 `file:///Users/x/Light-Claw/...` 链接，在 GitHub 网页浏览时会失效；
+- [.github/workflows/deploy.yml](.github/workflows/deploy.yml) 仍绑定 `push` 到 `main`，在仅同步门面文档与源码版本时可能触发预期之外的服务器部署工作流；
+- 根 [README.md](README.md) 的架构展示区尚缺少 HTTP/SSE 异步 `POST /runs` 与 `Last-Event-ID` 断线续传的直观运行实录图。
+
+改动内容：
+1. **修复文档死链**：将 [packages/lightclaw/docs/backend-architecture.zh-CN.md](packages/lightclaw/docs/backend-architecture.zh-CN.md) 中 `audit/tool-audit.ts`、`observability.ts`、`archive-search.ts`、`mcp/manager.ts` 的 4 处 `file://` 绝对链接全部替换为相对路径 `../src/...`。
+2. **收口部署工作流触发条件**：将 [.github/workflows/deploy.yml](.github/workflows/deploy.yml) 的触发事件收口为仅手动 `workflow_dispatch`，移除 `push: branches: [main]`。
+3. **补充本地 `mock/faux` HTTP/SSE 实录图**：在本地 `LIGHTCLAW_LLM_MODE=mock`（`faux` provider）+ SQLite WAL 模式下真实启动 `OpsHttpServer`，通过真实 `fetch` 依次完成 `POST /api/v1/sessions`（`201`）→ `POST /api/v1/sessions/:id/runs`（`202` + `Idempotency-Key` 重放 `X-Idempotency-Replayed: true`）→ `GET /api/v1/runs/:id/events`（`Last-Event-ID: 0` 接收 `1..3` 帧后断开）→ `Last-Event-ID: 3` 无损续传 `4..6` 至 `done`（1..6 单调递增且文本拼接精确匹配）→ Bob 越权查询返回 `404 SESSION_NOT_FOUND`，并将实测输出渲染为纯静态 SVG [packages/lightclaw/docs/images/http-sse-resume-demo.svg](packages/lightclaw/docs/images/http-sse-resume-demo.svg)，嵌入 [README.md](README.md)（保留飞书截图占位注释）。
+4. **工作区既有未提交改动隔离**：保留既有实验文件（`eval/`、`roadmap.md`、`packages/lightclaw/src/memory/abstention-guard.ts`、`packages/lightclaw/test/memory-closed-loop.test.ts`）不动，仅将已验证的产品、测试、文档与 CI 改动纳入本次提交并同步至远端 `lightclaw/main` 与 `lightclaw/release/lightclaw-v2`。
+
+影响文件：
+- [README.md](README.md)
+- [.github/workflows/deploy.yml](.github/workflows/deploy.yml)
+- [packages/lightclaw/docs/backend-architecture.zh-CN.md](packages/lightclaw/docs/backend-architecture.zh-CN.md)
+- [packages/lightclaw/docs/images/http-sse-resume-demo.svg](packages/lightclaw/docs/images/http-sse-resume-demo.svg)
+- [docs/engineering-change-log.zh-CN.md](docs/engineering-change-log.zh-CN.md)
+
+验证命令与实际边界：
+- 实录捕获脚本通过 `mock/faux` 本地单实例捕获真实 HTTP 状态码与 SSE 帧序列（零付费 token），`mode: mock/faux` 已明确标注于图像标题栏与图注；完整代码检查与提交/推送结果见提交前门禁输出。
